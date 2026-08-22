@@ -5,6 +5,7 @@ add_subdirectory(abacus_legalize_unittest)
 add_subdirectory(global_swap_unittest)
 add_subdirectory(independent_set_matching_unittest)
 add_subdirectory(k_reorder_unittest)
+add_subdirectory(alm_unittest)
 
 file(GLOB INSTALL_SRCS "${CMAKE_CURRENT_SOURCE_DIR}/*.py")
 install(

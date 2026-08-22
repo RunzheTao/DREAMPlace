@@ -16,6 +16,7 @@ add_subdirectory(fence_region)
 # legalization operators
 add_subdirectory(legality_check)
 add_subdirectory(macro_legalize)
+add_subdirectory(moreau_range_wirelength)
 add_subdirectory(greedy_legalize)
 add_subdirectory(abacus_legalize)
 # detailed placement operators
@@ -32,6 +33,7 @@ add_subdirectory(adjust_node_area)
 add_subdirectory(pin_weight_sum)
 add_subdirectory(timing)
 add_subdirectory(timing_heterosta)
+add_subdirectory(triangle_density)
 # gift initial placement 
 add_subdirectory(gift_init)
 
