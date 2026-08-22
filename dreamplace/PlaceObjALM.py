@@ -274,9 +274,18 @@ class PlaceObjALM(nn.Module):
         if den_l1 > 0:
             sigma0 = eta_sigma * wl_l1 / den_l1
         else:
-            sigma0 = eta_sigma * wl_l1 * self.r / max(self.A_mov * self.bin_area, 1e-30)
+            sigma0 = 0.0
+        fallback = eta_sigma * wl_l1 * self.r / max(self.A_mov * self.bin_area, 1e-30)
+        # L1 of JgT[g]+ can be macro-dominated (adaptec1 ~1e12) and make σ0
+        # unusable; the §4 den=0 fallback is the documented magnitude floor.
         if (not math.isfinite(sigma0)) or sigma0 <= 0:
-            sigma0 = 1.0
+            sigma0 = fallback
+        else:
+            sigma0 = max(float(sigma0), float(fallback))
+        logging.info(
+            "ALM sigma0 formula=%g fallback=%g used=%g (||dWL||1=%g ||JgT[g]+||1=%g)" %
+            (eta_sigma * wl_l1 / den_l1 if den_l1 > 0 else 0.0,
+             fallback, sigma0, wl_l1, den_l1))
         return float(sigma0), wl_l1, den_l1
 
     def s_fc(self):

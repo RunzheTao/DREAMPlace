@@ -94,11 +94,14 @@ class ALMPlace(BasicPlace.BasicPlace):
             lr_est = float(lr_est) if torch.is_tensor(lr_est) else float(lr_est)
             L = self._lipschitz(model)
             lr_lip = 1.0 / L
-            lr = float(min(lr_est, lr_lip))
+            # Precond already divides by per-cell L_i; 1/L on that space is ~1, not 1/L_unprecond.
+            lr = float(min(lr_est, 1.0))
             if not math.isfinite(lr) or lr <= 0:
-                lr = lr_lip
+                lr = min(1.0, lr_lip)
             optimizer.param_groups[0]["lr"] = lr
-            logging.info("ALM inner lr = %g (est %g, 1/L %g)" % (lr, lr_est, lr_lip))
+            logging.info(
+                "ALM inner lr = %g (est %g, precond-space cap 1, unprecond 1/L %g)" %
+                (lr, lr_est, lr_lip))
 
             outer_rounds = int(alm.get("outer_rounds", 30))
             inner_steps = int(alm.get("inner_steps", 40))
@@ -137,10 +140,8 @@ class ALMPlace(BasicPlace.BasicPlace):
                 if (not rho_frozen) or (not keep_after_freeze):
                     reset_nesterov_momentum(optimizer)
                 L = self._lipschitz(model)
-                lr = float(min(lr_est, 1.0 / L))
-                if not math.isfinite(lr) or lr <= 0:
-                    lr = 1.0 / L
-                optimizer.param_groups[0]["lr"] = lr
+                logging.info("ALM outer %d L=%g unprecond 1/L=%g lr=%g" %
+                             (outer, L, 1.0 / L, float(optimizer.param_groups[0]["lr"])))
 
                 obj_i, grad_i, phi_trace, inner_used = self._inner_solve(
                     pos, model, optimizer, placedb, eps, inner_steps)
@@ -229,12 +230,14 @@ class ALMPlace(BasicPlace.BasicPlace):
                     not nu_ever_capped, kkt_tol, s_fc_tol)
                 invariant_violations.extend(inv)
                 if inv:
-                    logging.warning("ALM invariant violations: %s" % inv)
+                    logging.warning(
+                        "ALM invariant violations (%d): %s" %
+                        (len(inv), inv[:8]))
                     if debug:
                         raise RuntimeError("ALM invariant violated: %s" % inv)
 
                 if not rho_frozen:
-                    if inner_used >= inner_steps:
+                    if inner_used >= inner_steps and overflow_v <= 4.0 * float(params.stop_overflow):
                         factor = 1.0
                     elif split_prev is None:
                         factor = kappa_rho
@@ -252,11 +255,13 @@ class ALMPlace(BasicPlace.BasicPlace):
                     model.set_rho_bar(rho)
                 split_prev = float(r_split.abs().max())
 
-                feas_norm = float(torch.linalg.vector_norm(torch.clamp(g, min=0)))
+                feas_l1 = float(torch.clamp(g, min=0).sum())
                 feas_floor = max(s_fc_tol * model.A_mov, 64.0 * float(torch.finfo(g.dtype).eps) * model.A_mov)
-                feasible_enough = feas_norm <= feas_floor
+                feasible_enough = feas_l1 <= feas_floor
                 stalled = (feas_prev is not None and not feasible_enough
-                           and feas_norm > theta * feas_prev)
+                           and feas_l1 > theta * feas_prev)
+                if rho_frozen and (not feasible_enough) and overflow_v > float(params.stop_overflow):
+                    stalled = True
                 cap_persistent = nu_capped_streak >= 2
                 if stalled or cap_persistent:
                     if sigma < sigma_max * (1.0 - 1e-12):
@@ -266,7 +271,7 @@ class ALMPlace(BasicPlace.BasicPlace):
                         sigma = float(sigma_max)
                         sigma_capped = True
                     model.set_sigma(sigma)
-                feas_prev = feas_norm
+                feas_prev = feas_l1
 
                 eps = max(
                     min(beta_eps * eps,
@@ -366,10 +371,6 @@ class ALMPlace(BasicPlace.BasicPlace):
         accepted_pos = pos.data.clone()
         accepted_obj, accepted_grad = obj, grad
         alpha = float(optimizer.param_groups[0]["lr"])
-        mapping = self._gradient_mapping(pos, grad, alpha, placedb)
-        if float(mapping.abs().max()) <= eps:
-            return accepted_obj, accepted_grad, phi_trace, 0
-
         used = 0
         for _inner in range(inner_steps):
             used += 1
@@ -448,29 +449,42 @@ class ALMPlace(BasicPlace.BasicPlace):
     def _check_invariants(self, model, phi_trace, history, rho, rho0, rho_end,
                           nu_max, trend_enabled, kkt_tol, s_fc_tol):
         violations = []
-        starts = model.netpin_start.detach().cpu().tolist()
         lam = model.lam
         p = lam.numel() // 2
-        root_two = math.sqrt(2.0)
-        for net, (begin, end) in enumerate(zip(starts, starts[1:])):
-            if end <= begin or int(model.net_mask[net]) == 0:
-                continue
-            for off in (0, p):
-                segment = lam[off + begin:off + end]
-                weight = float(model.net_weights[net])
-                scale = max(weight, float(segment.abs().max()), 1e-30)
-                total = float(segment.sum())
-                if abs(total) > 1e-9 * scale:
-                    violations.append("lam net %d axis not zero-sum: %r" % (net, total))
-                    break
-                norm = float(torch.linalg.vector_norm(segment))
-                if norm > root_two * weight * (1.0 + 1e-6):
-                    violations.append("lam net %d exceeds E6" % net)
-                    break
+        counts = model.netpin_start[1:] - model.netpin_start[:-1]
+        n_nets = int(counts.numel())
+        net_of_pin = torch.repeat_interleave(
+            torch.arange(n_nets, device=lam.device, dtype=torch.int64),
+            counts.to(dtype=torch.int64))
+        active = model.net_mask != 0
+        weights = model.net_weights.to(dtype=lam.dtype, device=lam.device)
+        ztol = max(1e-9, 32.0 * float(torch.finfo(lam.dtype).eps))
+        for off, axis in ((0, "x"), (p, "y")):
+            seg = lam[off:off + p]
+            sums = torch.zeros(n_nets, dtype=lam.dtype, device=lam.device)
+            sums.scatter_add_(0, net_of_pin, seg)
+            absmax = torch.zeros(n_nets, dtype=lam.dtype, device=lam.device)
+            absmax.scatter_reduce_(0, net_of_pin, seg.abs(), reduce="amax", include_self=True)
+            scale = torch.maximum(weights, absmax).clamp(min=1e-30)
+            bad = active & (sums.abs() > ztol * scale)
+            n_bad = int(bad.sum())
+            if n_bad:
+                idx = int(bad.nonzero(as_tuple=False).view(-1)[0])
+                violations.append(
+                    "lam %s not zero-sum on %d nets e.g. net %d sum=%r" %
+                    (axis, n_bad, idx, float(sums[idx])))
+            nsq = torch.zeros(n_nets, dtype=lam.dtype, device=lam.device)
+            nsq.scatter_add_(0, net_of_pin, seg * seg)
+            bound = math.sqrt(2.0) * weights * (1.0 + 1e-6)
+            bad_e6 = active & (nsq.sqrt() > bound)
+            n_e6 = int(bad_e6.sum())
+            if n_e6:
+                violations.append("lam %s exceeds E6 on %d nets" % (axis, n_e6))
         if model.nu.numel():
-            if float(model.nu.min()) < -1e-9 * max(abs(nu_max), 1e-30):
+            nu_eps = max(1e-9, 32.0 * float(torch.finfo(model.nu.dtype).eps))
+            if float(model.nu.min()) < -nu_eps * max(abs(nu_max), 1e-30):
                 violations.append("nu has a negative entry")
-            if float(model.nu.max()) > nu_max * (1.0 + 1e-9):
+            if float(model.nu.max()) > nu_max * (1.0 + nu_eps):
                 violations.append("nu exceeds nu_max")
         for index in range(1, len(phi_trace)):
             if phi_trace[index] > phi_trace[index - 1] + 1e-9 * max(abs(phi_trace[index - 1]), 1e-30):
