@@ -7,6 +7,7 @@
 import copy
 import logging
 import math
+import os
 import time
 
 import numpy as np
@@ -44,7 +45,8 @@ class ALMPlace(BasicPlace.BasicPlace):
         iteration = 0
         all_metrics = []
         alm = _alm_cfg(params)
-        debug = logging.getLogger().isEnabledFor(logging.DEBUG)
+        debug = logging.getLogger().isEnabledFor(logging.DEBUG) or (
+            os.environ.get("ALM_DEBUG", "0") == "1")
 
         if params.global_place_flag:
             model = PlaceObjALM.PlaceObjALM(
