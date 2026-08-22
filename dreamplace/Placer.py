@@ -21,6 +21,7 @@ import Params
 import PlaceDB
 import Timer
 import NonLinearPlace
+import ALMPlace
 import pdb
 
 
@@ -62,7 +63,10 @@ def place(params, learning_rate_value):
 
     # solve placement
     tt = time.time()
-    placer = NonLinearPlace.NonLinearPlace(params, placedb, timer)
+    if params.alm_opt_flag:
+        placer = ALMPlace.ALMPlace(params, placedb, timer)
+    else:
+        placer = NonLinearPlace.NonLinearPlace(params, placedb, timer)
     logging.info("non-linear placement initialization takes %.2f seconds" %
                  (time.time() - tt))
     metrics = placer(params, placedb, learning_rate_value)

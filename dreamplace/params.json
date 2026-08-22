@@ -302,6 +302,38 @@
     "description": "horizontal halo around movable macros",
     "default": 0
     },
+"alm_opt_flag": {
+    "description": "1 = ALM exact-HPWL global placement",
+    "default": 0
+    },
+"alm": {
+    "description": "ALM exact-HPWL options (consumed only when alm_opt_flag=1)",
+    "default": {
+        "eta_t": 4.0,
+        "delta_gap": 0.01,
+        "ramp_rounds": 20,
+        "kappa_rho_max": 2.0,
+        "outer_rounds": 30,
+        "inner_steps": 40,
+        "keep_momentum_after_freeze": 1,
+        "per_net_rho": 1,
+        "sigma0_scale": 1.0,
+        "nu_max_scale": 100.0,
+        "theta": 0.9,
+        "kappa_sigma": 2.0,
+        "eps0": 1.0,
+        "beta_eps": 0.5,
+        "eps_min": 1e-4,
+        "eps_residual_scale": 0.1,
+        "density_kernel": "footprint_triangle",
+        "triangle_r_bins": 1.0,
+        "density_mode": "A",
+        "warmstart_overflow": 0.3,
+        "kkt_tol": 1e-3,
+        "s_fc_tol": 0.088,
+        "alternate_xy": 0
+    }
+    },
 "macro_halo_y": {
     "description": "vertical halo around movable macros",
     "default": 0
