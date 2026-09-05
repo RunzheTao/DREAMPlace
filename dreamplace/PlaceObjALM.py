@@ -154,6 +154,73 @@ def validate_t_min_stop_rule_config(alm, t_min_rows, stop_rule):
                 % (tail_two_phase,))
 
 
+def validate_den_pace_config(alm, params_stop_overflow, density_model,
+                              wl_dual, inner_steps):
+    """Validate the opt-in eplace density-multiplier pacing controller."""
+    rule = str(alm.get("den_pace_rule", "off"))
+    if rule not in ("off", "hold"):
+        raise ValueError(
+            "alm.den_pace_rule must be 'off' or 'hold', got %r"
+            % (alm.get("den_pace_rule"),))
+    try:
+        log_q = float(alm.get("den_pace_log_q", 0.012))
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.den_pace_log_q must be a finite float > 0, got %r"
+            % (alm.get("den_pace_log_q"),))
+    if not (math.isfinite(log_q) and log_q > 0.0):
+        raise ValueError(
+            "alm.den_pace_log_q must be a finite float > 0, got %r"
+            % (alm.get("den_pace_log_q"),))
+    max_holds = alm.get("den_pace_max_holds", 60)
+    if (isinstance(max_holds, bool) or not isinstance(max_holds, int)
+            or max_holds < 0):
+        raise ValueError(
+            "alm.den_pace_max_holds must be a non-negative int (not bool), "
+            "got %r" % (max_holds,))
+
+    if rule == "off":
+        return rule, 0.20, log_q, max_holds
+
+    try:
+        ov_start = float(alm.get("den_pace_ov_start", 0.20))
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.den_pace_ov_start must be a finite float satisfying "
+            "0 < params.stop_overflow < alm.den_pace_ov_start <= 1.0, got %r"
+            % (alm.get("den_pace_ov_start"),))
+    try:
+        stop_overflow = float(params_stop_overflow)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.den_pace_rule='hold' requires a finite params.stop_overflow, "
+            "got %r" % (params_stop_overflow,))
+    if not (math.isfinite(ov_start) and math.isfinite(stop_overflow)
+            and 0.0 < stop_overflow < ov_start <= 1.0):
+        raise ValueError(
+            "alm.den_pace_ov_start must be a finite float satisfying "
+            "0 < params.stop_overflow < alm.den_pace_ov_start <= 1.0, "
+            "got stop_overflow=%r ov_start=%r"
+            % (params_stop_overflow, alm.get("den_pace_ov_start")))
+    if density_model != "eplace":
+        raise ValueError(
+            "alm.den_pace_rule='hold' requires alm.density_model='eplace', "
+            "got %r" % (density_model,))
+    if wl_dual != "none":
+        raise ValueError(
+            "alm.den_pace_rule='hold' requires alm.wl_dual='none', "
+            "got %r" % (wl_dual,))
+    if inner_steps != 1:
+        raise ValueError(
+            "alm.den_pace_rule='hold' requires alm.inner_steps=1, got %r"
+            % (inner_steps,))
+    tail_two_phase = str(alm.get("tail_two_phase", "off"))
+    if tail_two_phase == "on":
+        raise ValueError(
+            "alm.den_pace_rule='hold' requires alm.tail_two_phase != "
+            "'on', got %r" % (tail_two_phase,))
+    return rule, ov_start, log_q, max_holds
+
 def tail_eq_slack(mu_w, side_mass, opposite_mass_on_side):
     """F3(b): the EXACT residual the ±μw side identity can carry at finite γ.
 
@@ -619,6 +686,10 @@ class PlaceObjALM(nn.Module):
                     "alm.density_model='eplace': the switch recalibrates the "
                     "eplace density weight (lambda_den) on the pure-Moreau "
                     "force; got density_model=%r" % (self.density_model,))
+        (self.den_pace_rule, self.den_pace_ov_start, self.den_pace_log_q,
+         self.den_pace_max_holds) = validate_den_pace_config(
+             alm, getattr(params, "stop_overflow", None), self.density_model,
+             self.wl_dual, self.inner_steps)
         # Cadence of the gamma_tail retune.  "outer" is the S0/S1
         # once-per-outer schedule; "inner" additionally retunes gamma_tail on
         # every Nesterov step of phase 1, which is what the WA baseline does.
@@ -2608,6 +2679,52 @@ class PlaceObjALM(nn.Module):
                         min=LOWER_PCOF, max=UPPER_PCOF)
             self.density_weight *= mu
         return mu
+
+    def den_pace_hold(self, overflow_cur, overflow_prev, outer):
+        """Return whether this outer holds the eplace density-weight update."""
+        if getattr(self, "den_pace_rule", "off") != "hold":
+            return False, None
+
+        cur = float(overflow_cur)
+        prev = None if overflow_prev is None else float(overflow_prev)
+        latched = bool(getattr(self, "den_pace_latched", False))
+        if math.isfinite(cur) and not latched and cur <= getattr(
+                self, "den_pace_ov_start", 0.20):
+            latched = True
+            self.den_pace_latched = True
+            logging.info(
+                "ALM den-pace latched outer=%d overflow=%g" % (outer, cur))
+
+        if (not math.isfinite(cur)
+                or (prev is not None and not math.isfinite(prev))):
+            self.den_pace_last_r = None
+            if not getattr(self, "den_pace_nonfinite_logged", False):
+                logging.error(
+                    "ALM den-pace nonfinite overflow, falling back to "
+                    "unpaced update")
+                self.den_pace_nonfinite_logged = True
+            return False, None
+
+        r_k = None
+        if prev is not None:
+            eps = 1e-12
+            r_k = math.log((prev + eps) / (cur + eps))
+        self.den_pace_last_r = r_k
+        n_holds = int(getattr(self, "den_pace_n_holds", 0))
+        hold = (latched and r_k is not None
+                and r_k >= getattr(self, "den_pace_log_q", 0.012)
+                and n_holds < getattr(self, "den_pace_max_holds", 60))
+        if hold:
+            if n_holds == 0:
+                logging.info(
+                    "ALM den-pace first hold outer=%d r=%g" % (outer, r_k))
+            n_holds += 1
+            self.den_pace_n_holds = n_holds
+            if n_holds == self.den_pace_max_holds:
+                logging.info(
+                    "ALM den-pace max holds reached outer=%d holds=%d" %
+                    (outer, n_holds))
+        return hold, r_k
 
     def calibrate_sigma0(self, pos, eta_sigma=1.0):
         """σ0 = η·||∇WL||1 / ||J_g^T [g]+||1, fallback with area factor (04 §4)."""

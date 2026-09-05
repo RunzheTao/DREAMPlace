@@ -197,6 +197,37 @@ def tail_log_suffix(model, overflow_v):
     return suffix
 
 
+def update_eplace_density_weight_for_outer(model, hpwl, overflow_v, outer,
+                                            overflow_list):
+    """Apply this outer's eplace density-weight step and return pace state."""
+    pace_hold = False
+    pace_r = None
+    if getattr(model, "den_pace_rule", "off") == "hold":
+        ov_prev = None if outer == 0 else overflow_list[-1]
+        pace_hold, pace_r = model.den_pace_hold(overflow_v, ov_prev, outer)
+    if pace_hold:
+        model.eplace_prev_hpwl = hpwl
+    else:
+        interval = max(int(model.eplace_weight_interval or 0), 1)
+        if 1 % interval == 0:
+            mu_cap = getattr(model, 'mu_update_cap_per_outer', 0)
+            do_mu_update = ((mu_cap == 0)
+                            or (model.eplace_mu_iter < mu_cap))
+            if (do_mu_update
+                    and model.eplace_prev_hpwl is not None):
+                model.update_density_weight_hpwl(
+                    hpwl, model.eplace_prev_hpwl,
+                    model.eplace_mu_iter)
+                model.eplace_mu_iter += 1
+            if do_mu_update:
+                model.eplace_prev_hpwl = hpwl
+            elif mu_cap > 0:
+                logging.info(
+                    "ALM mu-cap outer=%d updates=%d cap=%d" %
+                    (outer, model.eplace_mu_iter, mu_cap))
+    return pace_hold, pace_r
+
+
 def schedule_tail_for_outer(model, outer, ov):
     """F1 + F3(c/d): one set_tail_overflow + set_gamma_tail before inner.
 
@@ -645,6 +676,11 @@ class ALMPlace(BasicPlace.BasicPlace):
                 model.eplace_mu_iter = 0
                 model.eplace_prev_hpwl = None
                 model.eplace_rho_end = rho_end
+                if getattr(model, "den_pace_rule", "off") != "off":
+                    model.den_pace_latched = False
+                    model.den_pace_n_holds = 0
+                    model.den_pace_last_r = None
+                    model.den_pace_nonfinite_logged = False
             pos = self.pos[0]
             gp_iter = [0]
             gp_plot_interval = int(getattr(params, 'gp_plot_interval', 0) or 0)
@@ -738,24 +774,11 @@ class ALMPlace(BasicPlace.BasicPlace):
                     hpwl = float(self.op_collections.hpwl_op(pos))
                     overflow, max_den = model.overflow_metric(pos)
                     overflow_v = float(overflow.detach()) if torch.is_tensor(overflow) else float(overflow)
+                    pace_hold = False
+                    pace_r = None
                     if model.wl_dual == "none":
-                        interval = max(int(model.eplace_weight_interval or 0), 1)
-                        if 1 % interval == 0:
-                            mu_cap = getattr(model, 'mu_update_cap_per_outer', 0)
-                            do_mu_update = ((mu_cap == 0)
-                                            or (model.eplace_mu_iter < mu_cap))
-                            if (do_mu_update
-                                    and model.eplace_prev_hpwl is not None):
-                                model.update_density_weight_hpwl(
-                                    hpwl, model.eplace_prev_hpwl,
-                                    model.eplace_mu_iter)
-                                model.eplace_mu_iter += 1
-                            if do_mu_update:
-                                model.eplace_prev_hpwl = hpwl
-                            elif mu_cap > 0:
-                                logging.info(
-                                    "ALM mu-cap outer=%d updates=%d cap=%d" %
-                                    (outer, model.eplace_mu_iter, mu_cap))
+                        pace_hold, pace_r = update_eplace_density_weight_for_outer(
+                            model, hpwl, overflow_v, outer, overflow_list)
 
                 d = model.last_d
                 g = model.last_g
@@ -849,6 +872,12 @@ class ALMPlace(BasicPlace.BasicPlace):
                         precond_suffix = (
                             " precond=[%g,%g,%g]" %
                             (float(pc.min()), float(pc.median()), float(pc.max())))
+                    pace_suffix = ""
+                    if getattr(model, "den_pace_rule", "off") != "off":
+                        r_log = float("nan") if pace_r is None else pace_r
+                        pace_suffix = " pace=%s r=%.4f holds=%d" % (
+                            "hold" if pace_hold else "adv", r_log,
+                            model.den_pace_n_holds)
                     if model.wl_dual == "none":
                         e_log = r1_log = phi_log = collapse_log = "NA"
                     else:
@@ -860,12 +889,13 @@ class ALMPlace(BasicPlace.BasicPlace):
                     logging.info(
                         "ALM outer %d rho=%g density_weight=%g E=%s HPWL=%g "
                         "overflow=%g r1=%s inner=%d Phi=%s "
-                        "collapse_frac=%s t_bar=%g s_p50=%g%s%s" %
+                        "collapse_frac=%s t_bar=%g s_p50=%g%s%s%s" %
                         (outer, rho, float(model.density_weight), e_log, hpwl,
                          overflow_v, r1_log, inner_used, phi_log,
                          collapse_log, t_bar, s_p50,
                          precond_suffix,
-                         tail_log_suffix(model, overflow_v)))
+                         tail_log_suffix(model, overflow_v),
+                         pace_suffix))
                     if getattr(model, "tsrf", None) is not None:
                         logging.info(tsrf.format_log(
                             model.tsrf, outer, overflow_v, "%g"))
