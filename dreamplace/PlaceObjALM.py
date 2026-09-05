@@ -373,11 +373,12 @@ class PlaceObjALM(nn.Module):
         # R17-D1: where the precondition clamp bites.  "rho_scaled" is the R16d
         # form; "wa_like" divides the whole bracket by rho_bar so clamp(min=1)
         # stops erasing the degree structure at outer 0.
+        # Phase 8: "wa" = WA's own bracket clamp(pws + density_weight*area, 1); rho_bar is NOT in the bracket.
         self.eplace_precond = str(alm.get("eplace_precond", "rho_scaled"))
-        if self.eplace_precond not in ("rho_scaled", "wa_like"):
+        if self.eplace_precond not in ("rho_scaled", "wa_like", "wa"):
             raise ValueError(
-                "alm.eplace_precond must be 'rho_scaled' or 'wa_like', got %r"
-                % (self.eplace_precond,))
+                "alm.eplace_precond must be 'rho_scaled', 'wa_like', or 'wa', "
+                "got %r" % (self.eplace_precond,))
         if self.eplace_precond != "rho_scaled" and self.density_model != "eplace":
             raise ValueError(
                 "alm.eplace_precond=%r requires density_model='eplace'"
@@ -2275,6 +2276,13 @@ class PlaceObjALM(nn.Module):
         return torch.ones_like(self.net_weights)
 
     def precondition_vector(self):
+        if self.density_model == "eplace" and self.eplace_precond == "wa":
+            # Phase 8: WA's own bracket clamp(pws_op(net_weights) + density_weight*area, 1).
+            # Uses net_weights regardless of per_net_rho (WA PlaceObj.py always passes
+            # net_weights); rho_bar is NOT in the bracket.
+            precond = (self.pws_op(self.net_weights) +
+                       self.density_weight * self.data_collections.node_areas)
+            return precond.clamp(min=1.0)
         pws = self.pws_op(self.pws_weights())
         if self.density_model == "eplace":
             if self.eplace_precond == "wa_like":

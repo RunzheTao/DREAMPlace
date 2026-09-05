@@ -755,7 +755,7 @@ class TestTE10EplacePrecond(unittest.TestCase):
     def test_illegal_value_raises(self):
         with self.assertRaises(ValueError):
             _init_raise({"density_mode": "A", "density_model": "eplace",
-                         "eplace_precond": "wa"},
+                         "eplace_precond": "bogus"},
                         _NS(num_filler_nodes=4, regions=[]))
         with self.assertRaises(ValueError):
             _init_raise({"density_mode": "A", "density_model": "phr",

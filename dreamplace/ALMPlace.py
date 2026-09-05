@@ -832,10 +832,9 @@ class ALMPlace(BasicPlace.BasicPlace):
                     t_bar = 1.0 / float(model.rho_bar)
                     s_p50 = float(model.s_net.median())
                     # R17-D1 diagnostic: never enters backward, only appended on
-                    # the wa_like arm so the default line stays byte-identical.
+                    # non-default precond arms so the default line stays byte-identical.
                     precond_suffix = ""
-                    if (model.wl_dual != "none"
-                            and model.eplace_precond != "rho_scaled"
+                    if (model.eplace_precond != "rho_scaled"
                             and model.last_precond is not None):
                         pc = model.last_precond
                         precond_suffix = (
