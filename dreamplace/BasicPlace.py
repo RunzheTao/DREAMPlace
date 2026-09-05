@@ -1135,7 +1135,11 @@ class BasicPlace(nn.Module):
         @param params parameters
         @param placedb placement database
         """
-        return draw_place.DrawPlace(placedb)
+        return draw_place.DrawPlace(
+            placedb,
+            gp_plot_fast=getattr(params, 'gp_plot_fast', 0),
+            gp_plot_width=getattr(params, 'gp_plot_width', 800),
+        )
 
     def validate(self, placedb, pos, iteration):
         """

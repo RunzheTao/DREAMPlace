@@ -13,12 +13,12 @@ int moreauForwardCudaLauncher(const T* pin_pos, const T* lam,
                               const int* flat_netpin, const int* netpin_start,
                               const T* rho_net, const T* net_weights,
                               const unsigned char* net_mask, int num_nets,
-                              int num_pins, T* d, T* partial_wl);
+                              int num_pins, int side_k, T* d, T* partial_wl);
 
 std::vector<at::Tensor> moreau_range_wirelength_forward(
     at::Tensor pin_pos, at::Tensor lam, at::Tensor flat_netpin,
     at::Tensor netpin_start, at::Tensor rho_net, at::Tensor net_weights,
-    at::Tensor net_mask, int deterministic_flag) {
+    at::Tensor net_mask, int deterministic_flag, int side_k) {
   CHECK_FLAT_CUDA(pin_pos);
   CHECK_EVEN(pin_pos);
   CHECK_CONTIGUOUS(pin_pos);
@@ -50,7 +50,7 @@ std::vector<at::Tensor> moreau_range_wirelength_forward(
             DREAMPLACE_TENSOR_DATA_PTR(rho_net, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(net_weights, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(net_mask, unsigned char), num_nets,
-            num_pins, DREAMPLACE_TENSOR_DATA_PTR(d, scalar_t),
+            num_pins, side_k, DREAMPLACE_TENSOR_DATA_PTR(d, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(partial_wl, scalar_t));
       });
 

@@ -134,12 +134,53 @@ ALM_HOST_DEVICE inline T prox_residual_core(const T* z, int degree, T tau, T* d,
   return pmax - pmin;
 }
 
+/// Spread low-side and high-side mass of dloc to the k_use extreme pins.
+/// Modifies dloc in-place; writes new span(p=z-d) and ||d||^2 to outputs.
+/// Called only when side_k >= 2 and degree >= 3.
+template <typename T>
+ALM_HOST_DEVICE inline void apply_side_k_spread(
+    const T* z, int degree, int side_k, T* dloc, int* order,
+    T* new_span_out, T* new_d2_out) {
+  T M_lo = static_cast<T>(0), M_hi = static_cast<T>(0);
+  for (int i = 0; i < degree; ++i) {
+    if (dloc[i] < static_cast<T>(0)) {
+      M_lo += dloc[i];
+    } else {
+      M_hi += dloc[i];
+    }
+  }
+  for (int i = 0; i < degree; ++i) {
+    dloc[i] = static_cast<T>(0);
+  }
+  insertion_argsort(z, degree, order);
+  int k_use = (side_k < degree) ? side_k : (degree - 1);
+  T inv_k = static_cast<T>(1) / static_cast<T>(k_use);
+  T lo_share = M_lo * inv_k;
+  T hi_share = M_hi * inv_k;
+  for (int i = 0; i < k_use; ++i) {
+    dloc[order[i]] += lo_share;
+    dloc[order[degree - 1 - i]] += hi_share;
+  }
+  T pmin = z[0] - dloc[0];
+  T pmax = pmin;
+  T d2 = static_cast<T>(0);
+  for (int i = 0; i < degree; ++i) {
+    T p = z[i] - dloc[i];
+    if (p < pmin) pmin = p;
+    if (p > pmax) pmax = p;
+    d2 += dloc[i] * dloc[i];
+  }
+  *new_span_out = pmax - pmin;
+  *new_d2_out = d2;
+}
+
 /// One-axis per-net: reduce-before-shift then water fill.
+/// side_k=1 is bit-equivalent to the original path (no spread).
 template <typename T>
 ALM_HOST_DEVICE inline T net_axis_forward(
     const T* coord, const T* lam_axis, const int* flat_netpin, int begin,
     int end, T rho_e, T weight, T* d_axis, T* z, T* dloc, int* order,
-    T* ascending, T* desc, T* d_sorted) {
+    T* ascending, T* desc, T* d_sorted, int side_k = 1) {
   int degree = end - begin;
   if (degree <= 0) {
     return 0;
@@ -155,11 +196,17 @@ ALM_HOST_DEVICE inline T net_axis_forward(
   T tau = weight / rho_e;
   T span = prox_residual_core(z, degree, tau, dloc, order, ascending, desc,
                               d_sorted);
-  T d2 = 0;
+  T d2 = static_cast<T>(0);
+  if (side_k >= 2 && degree >= 3) {
+    apply_side_k_spread(z, degree, side_k, dloc, order, &span, &d2);
+  } else {
+    for (int k = 0; k < degree; ++k) {
+      d2 += dloc[k] * dloc[k];
+    }
+  }
   for (int k = 0; k < degree; ++k) {
     int pin = flat_netpin[begin + k];
     d_axis[pin] = dloc[k];
-    d2 += dloc[k] * dloc[k];
   }
   return weight * span + static_cast<T>(0.5) * rho_e * d2 -
          lam_sq / (static_cast<T>(2) * rho_e);

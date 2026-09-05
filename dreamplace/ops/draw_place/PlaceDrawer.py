@@ -35,6 +35,8 @@ class PlaceDrawer(object):
                 num_movable_nodes,
                 num_filler_nodes,
                 filename,
+                gp_plot_fast=0,
+                gp_plot_width=800,
                 iteration=None):
         """
         @brief python implementation of placement drawer.  
@@ -72,12 +74,14 @@ class PlaceDrawer(object):
         pin2node_map = np.array(pin2node_map)
         try:
             tt = time.time()
+            fast = bool(gp_plot_fast)
+            width_base = int(gp_plot_width) if gp_plot_width else 800
             if xh - xl < yh - yl:
-                height = 800 
+                height = width_base
                 width = round(height * (xh - xl) / (yh - yl))
             else:
-                width = 800 
-                height = round(width * (yh - yl) / (xh -xl))
+                width = width_base
+                height = round(width * (yh - yl) / (xh - xl))
             line_width = 0.1
             padding = 0
             surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
@@ -191,46 +195,45 @@ class PlaceDrawer(object):
             node_xh = normalize_x(node_xh)
             node_yh = normalize_y(node_yh)
             ctx.set_line_width(line_width)
-            #print("plot layout")
             # draw fixed macros
             ctx.set_source_rgba(1, 0, 0, alpha=0.5)
             for i in range(num_movable_nodes, num_physical_nodes):
                 ctx.rectangle(node_xl[i], node_yl[i], node_xh[i] - node_xl[i],
-                              node_yh[i] -
-                              node_yl[i])  # Rectangle(xl, yl, w, h)
+                              node_yh[i] - node_yl[i])
                 ctx.fill()
-            ctx.set_source_rgba(0, 0, 0, alpha=1.0)  # Solid color
-            for i in range(num_movable_nodes, num_physical_nodes):
-                draw_rect(node_xl[i], node_yl[i], node_xh[i], node_yh[i])
-            # draw fillers
-            if len(node_xl) > num_physical_nodes:  # filler is included
+            if not fast:
+                ctx.set_source_rgba(0, 0, 0, alpha=1.0)
+                for i in range(num_movable_nodes, num_physical_nodes):
+                    draw_rect(node_xl[i], node_yl[i], node_xh[i], node_yh[i])
+            # draw fillers (skipped in fast viz mode — ~160k cells on adaptec1)
+            if not fast and len(node_xl) > num_physical_nodes:
                 ctx.set_line_width(line_width)
                 ctx.set_source_rgba(115 / 255.0,
                                     115 / 255.0,
                                     125 / 255.0,
-                                    alpha=0.5)  # Solid color
+                                    alpha=0.5)
                 for i in range(num_physical_nodes, num_nodes):
                     ctx.rectangle(node_xl[i], node_yl[i],
                                   node_xh[i] - node_xl[i], node_yh[i] -
-                                  node_yl[i])  # Rectangle(xl, yl, w, h)
+                                  node_yl[i])
                     ctx.fill()
                 ctx.set_source_rgba(230 / 255.0,
                                     230 / 255.0,
                                     250 / 255.0,
-                                    alpha=0.3)  # Solid color
+                                    alpha=0.3)
                 for i in range(num_physical_nodes, num_nodes):
                     draw_rect(node_xl[i], node_yl[i], node_xh[i], node_yh[i])
-            # draw cells
-            ctx.set_line_width(line_width * 2)
-            ctx.set_source_rgba(0, 0, 1, alpha=0.5)  # Solid color
+            # draw movable cells
+            ctx.set_line_width(line_width * (1 if fast else 2))
+            ctx.set_source_rgba(0, 0, 1, alpha=0.5)
             for i in range(num_movable_nodes):
                 ctx.rectangle(node_xl[i], node_yl[i], node_xh[i] - node_xl[i],
-                              node_yh[i] -
-                              node_yl[i])  # Rectangle(xl, yl, w, h)
+                              node_yh[i] - node_yl[i])
                 ctx.fill()
-            ctx.set_source_rgba(0, 0, 0.8, alpha=0.8)  # Solid color
-            for i in range(num_movable_nodes):
-                draw_rect(node_xl[i], node_yl[i], node_xh[i], node_yh[i])
+            if not fast:
+                ctx.set_source_rgba(0, 0, 0.8, alpha=0.8)
+                for i in range(num_movable_nodes):
+                    draw_rect(node_xl[i], node_yl[i], node_xh[i], node_yh[i])
             ## draw cell indices
             #for i in range(num_nodes):
             #    ctx.move_to((node_xl[i]+node_xh[i])/2, (node_yl[i]+node_yh[i])/2)

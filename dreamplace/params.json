@@ -108,6 +108,22 @@
     "description" : "whether plot solution or not", 
     "default" : 0
     },
+"gp_plot_interval" : {
+    "description" : "when >0 and plot_flag=1, save a GP frame every N global iterations (post-step for WA; inner-step for ALM). 0 keeps legacy WA cadence (every 100 iters).",
+    "default" : 0
+    },
+"gp_plot_scope" : {
+    "description" : "ALM only: inner = every inner Nesterov step; outer = one frame per outer round.",
+    "default" : "inner"
+    },
+"gp_plot_fast" : {
+    "description" : "fast GP viz: lower resolution, skip fillers and per-cell strokes (legacy path when 0).",
+    "default" : 0
+    },
+"gp_plot_width" : {
+    "description" : "GP viz image width in pixels; height scales with die aspect ratio (800=legacy).",
+    "default" : 800
+    },
 "RePlAce_ref_hpwl" : {
     "description" : "reference HPWL used in RePlAce for updating density weight", 
     "default" : 350000
@@ -314,7 +330,7 @@
         "ramp_rounds": 20,
         "kappa_rho_max": 2.0,
         "outer_rounds": 30,
-        "inner_steps": 40,
+        "inner_steps": 20,
         "keep_momentum_after_freeze": 1,
         "per_net_rho": 1,
         "sigma0_scale": 1.0,
@@ -331,7 +347,30 @@
         "warmstart_overflow": 0.3,
         "kkt_tol": 1e-3,
         "s_fc_tol": 0.088,
-        "alternate_xy": 0
+        "alternate_xy": 0,
+            "constraint_kernel": "triangle",
+            "inner_schedule": "const",
+            "density_metric": "identity",
+            "metric_theta": 0,
+            "metric_radius_bins": 0,
+            "metric_ov_switch": 0.15,
+            "transport_mode": "legacy",
+            "transport_force_ratio": 0,
+            "transport_filler_scale": 1.0,
+            "transport_num_bins": 128,
+            "transport_screen": 0,
+            "transport_ov_hi": 0.30,
+            "transport_ov_lo": 0.10,
+            "transport_mu_tail": 0.15,
+            "divergence_window": 0,
+            "cap_util_scale": 0.0,
+            "density_model": "phr",
+            "eplace_weight_interval": 0,
+            "rho_overflow_gate": "off",
+            "lambda_overflow_gate": "off",
+            "rho_net_scale": "off",
+            "rho_net_scale_clip": [0.2, 5.0],
+            "eplace_precond": "rho_scaled"
     }
     },
 "macro_halo_y": {

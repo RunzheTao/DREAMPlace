@@ -17,6 +17,8 @@ add_subdirectory(fence_region)
 add_subdirectory(legality_check)
 add_subdirectory(macro_legalize)
 add_subdirectory(moreau_range_wirelength)
+add_subdirectory(stwl_moreau)
+add_subdirectory(alm_tail_geometry)
 add_subdirectory(greedy_legalize)
 add_subdirectory(abacus_legalize)
 # detailed placement operators

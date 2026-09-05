@@ -246,6 +246,164 @@ class TriangleDensityTest(unittest.TestCase):
         self.__class__.max_cuda_rel = max_rel
         print("CUDA vs CPU max rel err = %g" % max_rel)
 
+    def _cases_with_tag(self, tag):
+        return [c for c in self.cases if tag in list(c["tags"])]
+
+    def test_dt4_active_boundary_continuity(self):
+        # 03 §6 DT4: sweep ν+σg through 0; val and grad have no jump.
+        cases = self._cases_with_tag("DT4")
+        self.assertGreaterEqual(len(cases), 3, "DT4 golden snapshots missing")
+        dtype = torch.float64
+        device = torch.device("cpu")
+        ordered = sorted(cases, key=lambda c: float(c["dt4_probe_x"]))
+        vals, grads = [], []
+        for case in ordered:
+            val, _g, act, _D, grad = run_op(case, dtype, device)
+            vals.append(float(val.detach()))
+            grads.append(grad.detach().cpu().clone())
+            residual = float((torch.as_tensor(case["nu"])
+                              + float(case["sigma"]) * _g.detach().cpu().reshape(-1))[0])
+            if case["name"] == "dt4_active_cross":
+                self.assertLessEqual(abs(residual), 1e-9)
+                self.assertLessEqual(float(act.abs().max()), 1e-9)
+        # Neighboring snapshots (Δx=1e-3) must not jump.
+        for i in range(1, len(ordered)):
+            dx = abs(float(ordered[i]["dt4_probe_x"]) - float(ordered[i - 1]["dt4_probe_x"]))
+            self.assertLess(abs(vals[i] - vals[i - 1]), 1e-5)
+            self.assertLess(float((grads[i] - grads[i - 1]).abs().max()), 0.05)
+            self.assertGreater(dx, 0.0)
+
+        # Independent C++ sweep. g is mark_non_differentiable; slope of g[0]
+        # is a centered difference of the forward residual (same quantity
+        # proto autograds). val and dval/dx come from the op backward.
+        cross_case = next(c for c in cases if c["name"] == "dt4_active_cross")
+        crossing = float(cross_case["dt4_crossing_x"])
+        sigma = float(cross_case["sigma"])
+
+        def eval_at(px):
+            pos = _t(cross_case["pos"], dtype, device).clone()
+            pos[0] = px
+            pos = pos.detach().requires_grad_(True)
+            nu = _t(cross_case["nu"], dtype, device)
+            sig = torch.as_tensor(sigma, dtype=dtype, device=device)
+            node_size_x = _t(cross_case["node_size_x"], dtype, device)
+            node_size_y = _t(cross_case["node_size_y"], dtype, device)
+            areas = _t(cross_case["areas"], dtype, device)
+            rho_t_cap = _t(cross_case["rho_t_cap"], dtype, device)
+            val, g = td.TriangleDensityFunction.apply(
+                pos, nu, sig, node_size_x, node_size_y, areas, rho_t_cap,
+                float(cross_case["xl"]), float(cross_case["yl"]),
+                float(cross_case["xh"]), float(cross_case["yh"]),
+                float(cross_case["bin_size_x"]), float(cross_case["bin_size_y"]),
+                float(cross_case["r"]), int(cross_case["num_bins_x"]),
+                int(cross_case["num_bins_y"]), int(cross_case["num_movable"]),
+                int(cross_case["num_filler"]), 0)
+            (grad,) = torch.autograd.grad(val, pos)
+            residual = float((nu.reshape(-1)[0] + sig * g.reshape(-1)[0]).detach())
+            return (float(val.detach()), float(grad[0].detach()), residual,
+                    float(g.reshape(-1)[0].detach()))
+
+        val_c, grad_c, res_c, _g0 = eval_at(crossing)
+        self.assertLessEqual(abs(res_c), 1e-8)
+        self.assertAlmostEqual(grad_c, 0.0, delta=1e-7)
+        hs = 1e-6
+        slope = (eval_at(crossing + hs)[3] - eval_at(crossing - hs)[3]) / (2.0 * hs)
+        curvature = sigma * slope * slope
+        for eps in (1e-4, 1e-6):
+            left_v, left_g, _, _ = eval_at(crossing - eps)
+            right_v, right_g, _, _ = eval_at(crossing + eps)
+            value_jump = abs(right_v - left_v)
+            gradient_jump = abs(right_g - left_g)
+            self.assertLessEqual(value_jump, 0.6 * abs(curvature) * eps ** 2 + 1e-18)
+            self.assertLessEqual(gradient_jump, 1.2 * abs(curvature) * eps + 1e-12)
+            self.assertGreaterEqual(gradient_jump, 0.8 * abs(curvature) * eps - 1e-12)
+
+    def test_dt7_infeasible_nu_cap_sigma_upgrade_predicate(self):
+        # 03 §6 DT7, op-level: A_mov > ρ_t Σ cap, ν=min([ν+σg]₊,ν_max) caps,
+        # so the documented σ-upgrade path (nu_capped_streak ≥ 2) is armed.
+        # Full toy ALM loop stays on proto (DT6).
+        cases = self._cases_with_tag("DT7")
+        self.assertEqual(len(cases), 1, "expected one DT7 golden")
+        case = cases[0]
+        val, g, act, _D, _grad = run_op(case, torch.float64, torch.device("cpu"))
+        areas = case["areas"]
+        movable = int(case["num_movable"])
+        a_mov = float(areas[:movable].sum())
+        allow = float(case["rho_t"]) * float(case["cap"].sum())
+        self.assertGreater(a_mov, allow)
+        s_fc = float(torch.clamp(g, min=0).sum() / a_mov)
+        floor = float(case["s_fc_floor"])
+        self.assertGreaterEqual(s_fc + 1e-12, floor)
+        bin_area = float(case["bin_size_x"]) * float(case["bin_size_y"])
+        nu_max = float(case["nu_max_scale"]) * float(case["sigma"]) * bin_area
+        act_max = float(act.max())
+        self.assertGreater(act_max, nu_max)
+        nu_plus = torch.minimum(act, torch.as_tensor(nu_max, dtype=act.dtype))
+        self.assertGreaterEqual(float(nu_plus.max()), nu_max * (1.0 - 1e-12))
+        # σ-upgrade predicate in ALMPlace: cap_persistent if nu_capped 2 rounds.
+        nu_capped = bool((act > nu_max).any())
+        self.assertTrue(nu_capped)
+        feasible_enough = s_fc <= 0.088
+        self.assertFalse(feasible_enough)
+        would_upgrade_sigma = nu_capped or (not feasible_enough)
+        self.assertTrue(would_upgrade_sigma)
+
+    def test_dt8_order_second_difference_ratio(self):
+        # 03 §6 DT8-order: second-diff of D_b along a path across bin
+        # boundaries; footprint C² ⇒ ratio 0.50 ± 0.05 when h is halved.
+        cases = [c for c in self.cases if "DT8-order" in list(c["tags"])]
+        self.assertEqual(len(cases), 1, "expected one DT8-order golden")
+        case = cases[0]
+        dtype = torch.float64
+        device = torch.device("cpu")
+        nby = int(case["num_bins_y"])
+        bin_index = 1 * nby + 0  # bin x=1
+        node_size_x = _t(case["node_size_x"], dtype, device)
+        node_size_y = _t(case["node_size_y"], dtype, device)
+        areas = _t(case["areas"], dtype, device)
+        rho_t_cap = _t(case["rho_t_cap"], dtype, device)
+        nu = _t(case["nu"], dtype, device)
+        sigma = torch.as_tensor(float(case["sigma"]), dtype=dtype, device=device)
+        py = float(case["pos"][1])
+
+        def density_at(px):
+            pos = torch.tensor([px, py], dtype=dtype, device=device)
+            _val, g = td.TriangleDensityFunction.apply(
+                pos, nu, sigma, node_size_x, node_size_y, areas, rho_t_cap,
+                float(case["xl"]), float(case["yl"]), float(case["xh"]),
+                float(case["yh"]), float(case["bin_size_x"]),
+                float(case["bin_size_y"]), float(case["r"]),
+                int(case["num_bins_x"]), int(case["num_bins_y"]),
+                int(case["num_movable"]), int(case["num_filler"]), 0)
+            return float((g + rho_t_cap).reshape(-1)[bin_index].detach())
+
+        # g is non-differentiable in the C++ op; recover dD/dx by centered
+        # differences of the forward density (proto autograds the same D_b).
+        def dD_dx(px, delta=1e-7):
+            return (density_at(px + delta) - density_at(px - delta)) / (2.0 * delta)
+
+        reference_h = 2.0e-6
+        for x0 in (1.0, 2.0):
+            def derivative_difference(h):
+                return (dD_dx(x0 + h) - dD_dx(x0)) / h
+
+            reference = derivative_difference(reference_h)
+            errors = [abs(derivative_difference(h) - reference) for h in (0.04, 0.02)]
+            ratio = errors[1] / errors[0]
+            self.assertAlmostEqual(
+                ratio, 0.50, delta=0.05,
+                msg="DT8-order first-diff-of-grad ratio at x0=%g got %g" % (x0, ratio))
+
+            def scaled_third(h):
+                vals = [density_at(x0 - h + i * h) for i in range(4)]
+                return abs(vals[3] - 3 * vals[2] + 3 * vals[1] - vals[0]) / h ** 2
+
+            third = [scaled_third(h) for h in (0.04, 0.02)]
+            third_ratio = third[1] / third[0]
+            self.assertAlmostEqual(
+                third_ratio, 0.50, delta=0.05,
+                msg="DT8-order third-diff ratio at x0=%g got %g" % (x0, third_ratio))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

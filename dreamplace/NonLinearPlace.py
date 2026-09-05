@@ -423,10 +423,12 @@ class NonLinearPlace(BasicPlace.BasicPlace):
                     elif optimizer_name.lower() != "nesterov":
                         assert 0, "unsupported optimizer %s" % (optimizer_name)
 
-                    # plot placement
-                    if params.plot_flag and (iteration % 100 == 0 or iteration == 999):
-                        cur_pos = self.pos[0].data.clone().cpu().numpy()
-                        self.plot(params, placedb, iteration, cur_pos)
+                    # plot placement (legacy: pre-step every 100 iters; gp_plot_interval>0: post-step)
+                    gp_plot_interval = int(getattr(params, 'gp_plot_interval', 0) or 0)
+                    if params.plot_flag and gp_plot_interval <= 0:
+                        if iteration % 100 == 0 or iteration == 999:
+                            cur_pos = self.pos[0].data.clone().cpu().numpy()
+                            self.plot(params, placedb, iteration, cur_pos)
 
                     # Clear the grads, reconstruct the placement model, compute the loss value, and the gradients
                     def closure():
@@ -458,6 +460,13 @@ class NonLinearPlace(BasicPlace.BasicPlace):
                         make_parameter_update()
 
                     logging.info("optimizer step %.3f ms" % ((time.time() - t3) * 1000))
+
+                    gp_plot_interval = int(getattr(params, 'gp_plot_interval', 0) or 0)
+                    if params.plot_flag and gp_plot_interval > 0:
+                        next_iter = iteration + 1
+                        if next_iter % gp_plot_interval == 0:
+                            cur_pos = self.pos[0].data.clone().cpu().numpy()
+                            self.plot(params, placedb, next_iter, cur_pos)
 
                       # Perform timing-opt.
                     if params.global_place_flag and params.timing_opt_flag and \
@@ -625,6 +634,11 @@ class NonLinearPlace(BasicPlace.BasicPlace):
                 for Lgamma_step in range(model.Lgamma_iteration):
                     Lgamma_metrics.append([])
                     Llambda_metrics = Lgamma_metrics[-1]
+                    gp_plot_interval_boot = int(getattr(params, 'gp_plot_interval', 0) or 0)
+                    if (Lgamma_step == 0 and params.plot_flag
+                            and gp_plot_interval_boot > 0):
+                        cur_pos = self.pos[0].data.clone().cpu().numpy()
+                        self.plot(params, placedb, 0, cur_pos)
                     for Llambda_density_weight_step in range(model.Llambda_density_weight_iteration):
                         Llambda_metrics.append([])
                         Lsub_metrics = Llambda_metrics[-1]

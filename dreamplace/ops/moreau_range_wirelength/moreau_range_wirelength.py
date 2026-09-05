@@ -24,17 +24,18 @@ def _rho_pin(rho_net, netpin_start, num_pins, pin_pos):
 class MoreauRangeWirelengthFunction(Function):
     @staticmethod
     def forward(ctx, pin_pos, lam, flat_netpin, netpin_start, rho_net,
-                net_weights, net_mask, deterministic_flag):
+                net_weights, net_mask, deterministic_flag, side_k=1):
         pin_pos_flat = pin_pos.view(pin_pos.numel())
         lam_flat = lam.view(lam.numel())
         if pin_pos_flat.is_cuda:
             func = moreau_range_wirelength_cuda.forward
             wl, d = func(pin_pos_flat, lam_flat, flat_netpin, netpin_start,
-                         rho_net, net_weights, net_mask, int(deterministic_flag))
+                         rho_net, net_weights, net_mask, int(deterministic_flag),
+                         int(side_k))
         else:
             func = moreau_range_wirelength_cpp.forward
             wl, d = func(pin_pos_flat, lam_flat, flat_netpin, netpin_start,
-                         rho_net, net_weights, net_mask)
+                         rho_net, net_weights, net_mask, int(side_k))
         rho_pin = _rho_pin(rho_net, netpin_start, pin_pos_flat.numel() // 2,
                            pin_pos_flat)
         ctx.save_for_backward(d, rho_pin)
@@ -50,20 +51,22 @@ class MoreauRangeWirelengthFunction(Function):
         d, rho_pin = ctx.saved_tensors
         scale = dout_wl.to(dtype=d.dtype, device=d.device)
         grad_pin = scale * rho_pin * d
-        return grad_pin, None, None, None, None, None, None, None
+        return grad_pin, None, None, None, None, None, None, None, None
 
 
 class MoreauRangeWirelength(nn.Module):
     def __init__(self, flat_netpin, netpin_start, net_weights, net_mask,
-                 deterministic_flag=1):
+                 deterministic_flag=1, side_k=1):
         super(MoreauRangeWirelength, self).__init__()
         self.flat_netpin = flat_netpin
         self.netpin_start = netpin_start
         self.net_weights = net_weights
         self.net_mask = net_mask
         self.deterministic_flag = int(deterministic_flag)
+        self.side_k = int(side_k)
 
     def forward(self, pin_pos, lam, rho_net):
         return MoreauRangeWirelengthFunction.apply(
             pin_pos, lam, self.flat_netpin, self.netpin_start, rho_net,
-            self.net_weights, self.net_mask, self.deterministic_flag)
+            self.net_weights, self.net_mask, self.deterministic_flag,
+            self.side_k)

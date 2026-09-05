@@ -11,8 +11,8 @@ template <typename T>
 void moreauForwardLauncher(const T* pin_pos, const T* lam, const int* flat_netpin,
                            const int* netpin_start, const T* rho_net,
                            const T* net_weights, const unsigned char* net_mask,
-                           int num_nets, int num_pins, int num_threads, T* d,
-                           T* wl_out) {
+                           int num_nets, int num_pins, int num_threads, int side_k,
+                           T* d, T* wl_out) {
   T wl = 0;
 #pragma omp parallel num_threads(num_threads)
   {
@@ -46,10 +46,10 @@ void moreauForwardLauncher(const T* pin_pos, const T* lam, const int* flat_netpi
       T w = net_weights[net];
       local_wl += alm_moreau::net_axis_forward(
           x, lam_x, flat_netpin, begin, end, rho_e, w, dx, z, dloc, order,
-          ascending, desc, d_sorted);
+          ascending, desc, d_sorted, side_k);
       local_wl += alm_moreau::net_axis_forward(
           y, lam_y, flat_netpin, begin, end, rho_e, w, dy, z, dloc, order,
-          ascending, desc, d_sorted);
+          ascending, desc, d_sorted, side_k);
     }
 #pragma omp atomic
     wl += local_wl;
@@ -60,7 +60,7 @@ void moreauForwardLauncher(const T* pin_pos, const T* lam, const int* flat_netpi
 std::vector<at::Tensor> moreau_range_wirelength_forward(
     at::Tensor pin_pos, at::Tensor lam, at::Tensor flat_netpin,
     at::Tensor netpin_start, at::Tensor rho_net, at::Tensor net_weights,
-    at::Tensor net_mask) {
+    at::Tensor net_mask, int side_k) {
   CHECK_FLAT_CPU(pin_pos);
   CHECK_EVEN(pin_pos);
   CHECK_CONTIGUOUS(pin_pos);
@@ -93,7 +93,7 @@ std::vector<at::Tensor> moreau_range_wirelength_forward(
             DREAMPLACE_TENSOR_DATA_PTR(rho_net, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(net_weights, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(net_mask, unsigned char), num_nets,
-            num_pins, at::get_num_threads(),
+            num_pins, at::get_num_threads(), side_k,
             DREAMPLACE_TENSOR_DATA_PTR(d, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(wl, scalar_t));
       });

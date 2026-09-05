@@ -24,7 +24,9 @@ class DrawPlaceFunction(Function):
             site_width, row_height, 
             bin_size_x, bin_size_y, 
             num_movable_nodes, num_filler_nodes, 
-            filename
+            filename,
+            gp_plot_fast=0,
+            gp_plot_width=800,
             ):
         ret = draw_place_cpp.forward(
                 pos, 
@@ -48,7 +50,9 @@ class DrawPlaceFunction(Function):
                     site_width, row_height, 
                     bin_size_x, bin_size_y, 
                     num_movable_nodes, num_filler_nodes, 
-                    filename
+                    filename,
+                    gp_plot_fast=gp_plot_fast,
+                    gp_plot_width=gp_plot_width,
                     )
         return ret 
 
@@ -56,10 +60,12 @@ class DrawPlace(object):
     """ 
     @brief Draw placement
     """
-    def __init__(self, placedb):
+    def __init__(self, placedb, gp_plot_fast=0, gp_plot_width=800):
         """
         @brief initialization 
         """
+        self.gp_plot_fast = int(gp_plot_fast or 0)
+        self.gp_plot_width = int(gp_plot_width or 800)
         self.node_size_x = torch.from_numpy(placedb.node_size_x)
         self.node_size_y = torch.from_numpy(placedb.node_size_y)
         self.pin_offset_x = torch.from_numpy(placedb.pin_offset_x)
@@ -98,7 +104,9 @@ class DrawPlace(object):
                 self.bin_size_y, 
                 self.num_movable_nodes, 
                 self.num_filler_nodes, 
-                filename
+                filename,
+                self.gp_plot_fast,
+                self.gp_plot_width,
                 )
 
     def __call__(self, pos, filename):
