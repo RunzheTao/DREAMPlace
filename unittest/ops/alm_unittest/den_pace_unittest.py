@@ -5,8 +5,12 @@
 
 from __future__ import annotations
 
+import ast
+import inspect
 import math
 import os
+import re
+import subprocess
 import sys
 import unittest
 from unittest import mock
@@ -183,6 +187,167 @@ class TestDenPaceValidation(unittest.TestCase):
                 "den_pace_max_holds": 60,
             }),
             ("hold", 0.20, 0.012, 60))
+
+
+def _outer_log_format_from_source(source):
+    """Return the literal eplace outer-log format from an ALMPlace source."""
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.Call) or not node.args:
+            continue
+        arg = node.args[0]
+        if not (isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Mod)
+                and isinstance(arg.left, ast.Constant)):
+            continue
+        format_string = arg.left.value
+        if (isinstance(format_string, str)
+                and format_string.startswith("ALM outer %d rho=%g ")
+                and "density_weight=%g" in format_string):
+            return format_string
+    raise AssertionError("eplace outer-log format was not found")
+
+
+def _reset_den_pace_state_equivalent(model):
+    """Equivalent of ALMPlace.__call__'s per-run den-pace reset block."""
+    model.den_pace_latched = False
+    model.den_pace_n_holds = 0
+    model.den_pace_last_r = None
+    model.den_pace_nonfinite_logged = False
+
+
+def _pace_suffix_equivalent(rule, pace_hold, pace_r, n_holds):
+    """Equivalent of the eplace outer log's opt-in pace suffix."""
+    if rule == "off":
+        return ""
+    r_log = float("nan") if pace_r is None else pace_r
+    return " pace=%s r=%.4f holds=%d" % (
+        "hold" if pace_hold else "adv", r_log, n_holds)
+
+
+class TestDenPaceRound2(unittest.TestCase):
+    def test_rule_off_bypasses_den_pace_hold(self):
+        model = _CallSiteStub((True, 0.10), prev_hpwl=10.0, mu_iter=2)
+        model.den_pace_rule = "off"
+
+        hold, r_k = alp.update_eplace_density_weight_for_outer(
+            model, 11.0, 0.19, 3, [1.0, 0.20])
+
+        self.assertFalse(hold)
+        self.assertIsNone(r_k)
+        model.den_pace_hold.assert_not_called()
+        model.update_density_weight_hpwl.assert_called_once_with(11.0, 10.0, 2)
+        self.assertEqual(model.eplace_mu_iter, 3)
+        self.assertEqual(model.eplace_prev_hpwl, 11.0)
+
+    def test_reentry_reset_block_and_equivalent_fresh_behavior(self):
+        # This is an equivalent unit test, not a full ALMPlace outer-loop
+        # re-entry: driving that loop requires a placement database/optimizer.
+        source = inspect.getsource(alp.ALMPlace.__call__)
+        self.assertRegex(
+            source,
+            re.compile(
+                r'if getattr\(model, "den_pace_rule", "off"\) != "off":\s+'
+                r'model\.den_pace_latched = False\s+'
+                r'model\.den_pace_n_holds = 0\s+'
+                r'model\.den_pace_last_r = None\s+'
+                r'model\.den_pace_nonfinite_logged = False'))
+
+        reentered = _PaceStub()
+        reentered.den_pace_latched = True
+        reentered.den_pace_n_holds = 7
+        reentered.den_pace_last_r = 0.99
+        reentered.den_pace_nonfinite_logged = True
+        _reset_den_pace_state_equivalent(reentered)
+        fresh = _PaceStub()
+        self.assertEqual(
+            (reentered.den_pace_latched, reentered.den_pace_n_holds,
+             reentered.den_pace_last_r, reentered.den_pace_nonfinite_logged),
+            (False, 0, None, False))
+        self.assertEqual(
+            reentered.den_pace_hold(0.19, 0.30, 8),
+            fresh.den_pace_hold(0.19, 0.30, 8))
+        self.assertEqual(
+            (reentered.den_pace_latched, reentered.den_pace_n_holds,
+             reentered.den_pace_last_r, reentered.den_pace_nonfinite_logged),
+            (fresh.den_pace_latched, fresh.den_pace_n_holds,
+             fresh.den_pace_last_r, fresh.den_pace_nonfinite_logged))
+
+    def test_mu_cap_below_cap_advances_and_updates_multiplier(self):
+        model = _CallSiteStub((False, 0.10), prev_hpwl=10.0, mu_iter=1)
+        model.mu_update_cap_per_outer = 2
+
+        hold, r_k = alp.update_eplace_density_weight_for_outer(
+            model, 11.0, 0.19, 3, [1.0, 0.20])
+
+        self.assertFalse(hold)
+        self.assertEqual(r_k, 0.10)
+        model.den_pace_hold.assert_called_once_with(0.19, 0.20, 3)
+        model.update_density_weight_hpwl.assert_called_once_with(11.0, 10.0, 1)
+        self.assertEqual(model.eplace_mu_iter, 2)
+        self.assertEqual(model.eplace_prev_hpwl, 11.0)
+
+    def test_mu_cap_reached_skips_update_preserves_prev_and_logs(self):
+        model = _CallSiteStub((False, 0.10), prev_hpwl=10.0, mu_iter=2)
+        model.mu_update_cap_per_outer = 2
+
+        with mock.patch.object(alp.logging, "info") as info:
+            hold, r_k = alp.update_eplace_density_weight_for_outer(
+                model, 11.0, 0.19, 3, [1.0, 0.20])
+
+        self.assertFalse(hold)
+        self.assertEqual(r_k, 0.10)
+        model.den_pace_hold.assert_called_once_with(0.19, 0.20, 3)
+        model.update_density_weight_hpwl.assert_not_called()
+        self.assertEqual(model.eplace_mu_iter, 2)
+        info.assert_called_once_with("ALM mu-cap outer=3 updates=2 cap=2")
+        # Reaching the cap has hold semantics for mu, but must still carry this
+        # outer's HPWL forward for the next outer.
+        self.assertEqual(model.eplace_prev_hpwl, 10.0)
+
+    def test_enabled_pace_suffix_text_and_order_after_tail_suffix(self):
+        source = inspect.getsource(alp.ALMPlace.__call__)
+        self.assertIn('r_log = float("nan") if pace_r is None else pace_r', source)
+        self.assertIn('pace_suffix = " pace=%s r=%.4f holds=%d" % (', source)
+        log_start = source.index('"ALM outer %d rho=%g density_weight=%g')
+        tail_arg = source.index('tail_log_suffix(model, overflow_v),', log_start)
+        pace_arg = source.index('pace_suffix))', log_start)
+        self.assertLess(tail_arg, pace_arg)
+
+        tail_suffix = " tail_mode=on"
+        hold_suffix = _pace_suffix_equivalent("hold", True, 0.125, 3)
+        advance_suffix = _pace_suffix_equivalent("hold", False, None, 3)
+        self.assertEqual(hold_suffix, " pace=hold r=0.1250 holds=3")
+        self.assertEqual(advance_suffix, " pace=adv r=nan holds=3")
+        self.assertEqual("ALM outer" + tail_suffix + hold_suffix,
+                         "ALM outer tail_mode=on pace=hold r=0.1250 holds=3")
+
+    def test_disabled_outer_log_matches_head_baseline(self):
+        # The trailing empty suffix makes the disabled output byte-for-byte
+        # identical to the parent of the den-pace commit.
+        installed_source = inspect.getsource(alp)
+        baseline_source = subprocess.check_output(
+            ["git", "show", "d8b74b5^:dreamplace/ALMPlace.py"],
+            cwd=INSTALL_OR_SRC, text=True)
+        current_format = _outer_log_format_from_source(installed_source)
+        baseline_format = _outer_log_format_from_source(baseline_source)
+        self.assertIn('pace_suffix = ""', installed_source)
+        self.assertEqual(_pace_suffix_equivalent("off", False, None, 9), "")
+        self.assertEqual(current_format, baseline_format + "%s")
+        shared_values = (
+            4, 1.25, 2.5, "NA", 100.0, 0.19, "NA", 6, "NA", "NA",
+            0.4, 0.5, " precond", " tail")
+        self.assertEqual(current_format % (shared_values + ("",)),
+                         baseline_format % shared_values)
+
+    def test_outer_zero_with_no_previous_hpwl_refreshes_without_mu_update(self):
+        model = _CallSiteStub((False, None), prev_hpwl=None, mu_iter=0)
+        hold, r_k = alp.update_eplace_density_weight_for_outer(
+            model, 11.0, 0.19, 0, [1.0])
+        self.assertFalse(hold)
+        self.assertIsNone(r_k)
+        model.den_pace_hold.assert_called_once_with(0.19, None, 0)
+        model.update_density_weight_hpwl.assert_not_called()
+        self.assertEqual(model.eplace_mu_iter, 0)
+        self.assertEqual(model.eplace_prev_hpwl, 11.0)
 
 
 if __name__ == "__main__":
