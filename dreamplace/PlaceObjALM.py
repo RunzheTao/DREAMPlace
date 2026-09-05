@@ -98,6 +98,62 @@ def validate_wl_dual_config(alm):
     return wl_dual
 
 
+def validate_t_min_stop_rule_config(alm, t_min_rows, stop_rule):
+    """Validate the narrowly-scoped Moreau-radius floor and WA stop rule."""
+    density_model = str(alm.get("density_model", "phr"))
+    tail_two_phase = str(alm.get("tail_two_phase", "off"))
+
+    if t_min_rows > 0.0:
+        if density_model != "eplace":
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.density_model='eplace', got %r"
+                % (density_model,))
+        rho_overflow_gate = str(alm.get("rho_overflow_gate", "off"))
+        if rho_overflow_gate != "gamma":
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.rho_overflow_gate='gamma', "
+                "got %r" % (rho_overflow_gate,))
+        rho_net_scale = str(alm.get("rho_net_scale", "off"))
+        if rho_net_scale != "off":
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.rho_net_scale='off', got %r"
+                % (rho_net_scale,))
+        try:
+            rho_mid_h = float(alm.get("rho_mid_h", 1.0))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.rho_mid_h=1.0, got %r"
+                % (alm.get("rho_mid_h"),))
+        if rho_mid_h != 1.0:
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.rho_mid_h=1.0, got %r"
+                % (alm.get("rho_mid_h"),))
+        try:
+            per_net_rho = int(alm.get("per_net_rho", 1))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.per_net_rho=1, got %r"
+                % (alm.get("per_net_rho"),))
+        if per_net_rho != 1:
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.per_net_rho=1, got %r"
+                % (alm.get("per_net_rho"),))
+        if tail_two_phase == "on":
+            raise ValueError(
+                "alm.t_min_rows>0 requires alm.tail_two_phase != 'on', got %r"
+                % (tail_two_phase,))
+
+    if stop_rule == "wa":
+        if density_model != "eplace":
+            raise ValueError(
+                "alm.stop_rule='wa' requires alm.density_model='eplace', got %r"
+                % (density_model,))
+        if tail_two_phase == "on":
+            raise ValueError(
+                "alm.stop_rule='wa' requires alm.tail_two_phase != 'on', got %r"
+                % (tail_two_phase,))
+
+
 def tail_eq_slack(mu_w, side_mass, opposite_mass_on_side):
     """F3(b): the EXACT residual the ±μw side identity can carry at finite γ.
 
@@ -154,6 +210,25 @@ class PlaceObjALM(nn.Module):
             raise ValueError(
                 "alm.gamma_t_scale must be a finite float > 0, got %r"
                 % (alm.get("gamma_t_scale"),))
+        try:
+            self.t_min_rows = float(alm.get("t_min_rows", 0.0))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "alm.t_min_rows must be a finite float >= 0, got %r"
+                % (alm.get("t_min_rows"),))
+        if not (math.isfinite(self.t_min_rows)
+                and self.t_min_rows >= 0.0):
+            raise ValueError(
+                "alm.t_min_rows must be a finite float >= 0, got %r"
+                % (alm.get("t_min_rows"),))
+        self.t_min_floor_logged = False
+        self.stop_rule = str(alm.get("stop_rule", "first"))
+        if self.stop_rule not in ("first", "wa"):
+            raise ValueError(
+                "alm.stop_rule must be 'first' or 'wa', got %r"
+                % (alm.get("stop_rule"),))
+        validate_t_min_stop_rule_config(
+            alm, self.t_min_rows, self.stop_rule)
         _p7_log = alm.get("p7_log", 0)
         if _p7_log not in (0, 1):
             raise ValueError(
@@ -2049,6 +2124,17 @@ class PlaceObjALM(nn.Module):
             overflow, gamma, self.bin_size_x, self.bin_size_y)
         t_min = 1.0 / max(float(rho_end), 1e-18)
         t = max(float(t), t_min, 1e-12)
+        t_min_rows = float(getattr(self, "t_min_rows", 0.0))
+        if t_min_rows > 0.0:
+            # floors the base t_bar = 1/rho_bar; consumed from the next outer (computed after this outer's solve, same timing as the unfloored gamma path).
+            t_floor = t_min_rows * float(self.placedb.row_height)
+            if t < t_floor:
+                t = t_floor
+                if not getattr(self, "t_min_floor_logged", False):
+                    logging.info(
+                        "ALM t_min floor active outer=%d t=%g floor=%g" %
+                        (getattr(self, "_current_outer", -1), t, t_floor))
+                    self.t_min_floor_logged = True
         return 1.0 / t, t
 
     def resolve_tail_gamma(self, overflow, gamma=None):

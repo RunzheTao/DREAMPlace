@@ -149,6 +149,13 @@ def resolve_rho_ov_map_end(rho_ov_end, rho0, rho_end):
     return v
 
 
+def alm_stop_ok(rule, overflow, stop_overflow, hpwl, prev_hpwl):
+    """Return the selected ALM overflow stop predicate."""
+    if rule == "wa":
+        return overflow <= stop_overflow and hpwl > prev_hpwl
+    return overflow <= stop_overflow
+
+
 def two_phase_on(model):
     """S2: True only on the explicit two-phase arm.  Default 'off'."""
     return getattr(model, "tail_two_phase", "off") == "on"
@@ -632,6 +639,8 @@ class ALMPlace(BasicPlace.BasicPlace):
             tail_force_mid_done = False
             tail_force_mid_outer = 10 if outer_rounds > 10 else outer_rounds // 2
 
+            if model.stop_rule == "wa":
+                prev_hpwl = float("inf")
             if eplace:
                 model.eplace_mu_iter = 0
                 model.eplace_prev_hpwl = None
@@ -882,6 +891,11 @@ class ALMPlace(BasicPlace.BasicPlace):
                                  if model.wl_dual != "none" else "NA")
                     kkt_declared = False
                     semantic_ok = overflow_v <= float(params.stop_overflow)
+                    if model.stop_rule == "wa":
+                        semantic_ok = alm_stop_ok(
+                            model.stop_rule, overflow_v,
+                            float(params.stop_overflow), hpwl, prev_hpwl)
+                        prev_hpwl = hpwl
                     s_fc = 0.0
                 else:
                     if model.wl_dual == "none":
