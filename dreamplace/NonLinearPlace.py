@@ -70,6 +70,35 @@ class NonLinearPlace(BasicPlace.BasicPlace):
         # global placement
         if params.global_place_flag:
 
+            alm = getattr(params, "alm", None)
+            p7 = 1 if (isinstance(alm, dict) and alm.get("p7_log", 0) == 1) else 0
+            if p7 == 1:
+                p7_net_degrees = (
+                    self.data_collections.flat_net2pin_start_map[1:]
+                    - self.data_collections.flat_net2pin_start_map[:-1])
+                p7_net_mask_deg2 = self.data_collections.net_mask_all & (
+                    p7_net_degrees == 2).to(
+                        self.data_collections.net_mask_all.dtype)
+                p7_net_mask_deg3_5 = self.data_collections.net_mask_all & (
+                    (p7_net_degrees >= 3) & (p7_net_degrees <= 5)).to(
+                        self.data_collections.net_mask_all.dtype)
+                p7_hpwl_deg2_op = BasicPlace.hpwl.HPWL(
+                    flat_netpin=self.data_collections.flat_net2pin_map,
+                    netpin_start=self.data_collections.flat_net2pin_start_map,
+                    pin2net_map=self.data_collections.pin2net_map,
+                    net_weights=self.data_collections.net_weights,
+                    net_mask=p7_net_mask_deg2,
+                    algorithm='net-by-net')
+                p7_hpwl_deg3_5_op = BasicPlace.hpwl.HPWL(
+                    flat_netpin=self.data_collections.flat_net2pin_map,
+                    netpin_start=self.data_collections.flat_net2pin_start_map,
+                    pin2net_map=self.data_collections.pin2net_map,
+                    net_weights=self.data_collections.net_weights,
+                    net_mask=p7_net_mask_deg3_5,
+                    algorithm='net-by-net')
+                gp_wall_start = time.time()
+                p7_opt_eval_snapshot = [0]
+
             global_place_stages  = params.global_place_stages
             # macro place use external 1 stage to place macros
             if params.macro_place_flag:
@@ -412,6 +441,11 @@ class NonLinearPlace(BasicPlace.BasicPlace):
 
                     # t1 = time.time()
                     cur_metric.evaluate(placedb, eval_ops, pos, model.data_collections)
+                    if p7 == 1:
+                        with torch.no_grad():
+                            pin_pos = self.op_collections.pin_pos_op(pos)
+                            hpwl_deg2 = p7_hpwl_deg2_op(pin_pos).item()
+                            hpwl_deg3_5 = p7_hpwl_deg3_5_op(pin_pos).item()
                     model.overflow = cur_metric.overflow.data.clone()
                     # logging.debug("evaluation %.3f ms" % ((time.time()-t1)*1000))
                     # t2 = time.time()
@@ -524,6 +558,22 @@ class NonLinearPlace(BasicPlace.BasicPlace):
 
                     # actually reports the metric before step
                     logging.info(cur_metric)
+                    if p7 == 1:
+                        if "obj_eval_count" in optimizer.param_groups[0]:
+                            p7_opt_eval_count = optimizer.param_groups[0]["obj_eval_count"]
+                            p7_eval_count = (
+                                p7_opt_eval_count - p7_opt_eval_snapshot[0]
+                                if p7_opt_eval_count >= p7_opt_eval_snapshot[0]
+                                else p7_opt_eval_count)
+                        else:
+                            p7_opt_eval_count = None
+                            p7_eval_count = -1
+                        logging.info(
+                            "P7 iteration %d hpwl_deg2=%g hpwl_deg3_5=%g gp_wall_s=%.6f eval_count=%d"
+                            % (iteration, hpwl_deg2, hpwl_deg3_5,
+                               time.time() - gp_wall_start, p7_eval_count))
+                        if p7_opt_eval_count is not None:
+                            p7_opt_eval_snapshot[0] = p7_opt_eval_count
                     # record the best outer cell overflow
                     if best_metric[0] is None or best_metric[0].overflow[-1] > cur_metric.overflow[-1]:
                         best_metric[0] = cur_metric

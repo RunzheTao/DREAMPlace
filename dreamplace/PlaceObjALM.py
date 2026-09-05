@@ -32,6 +32,72 @@ def _alm_cfg(params):
     return params.alm if isinstance(params.alm, dict) else dict(params.alm)
 
 
+def validate_wl_dual_config(alm):
+    """Validate the dual-free arm without constructing placement operators."""
+    wl_dual = str(alm.get("wl_dual", "alm"))
+    if wl_dual not in ("alm", "none"):
+        raise ValueError(
+            "alm.wl_dual must be 'alm' or 'none', got %r" % (wl_dual,))
+    if wl_dual == "alm":
+        return wl_dual
+
+    lambda_gate = str(alm.get("lambda_overflow_gate", "off"))
+    if lambda_gate != "off":
+        raise ValueError(
+            "alm.wl_dual='none' requires alm.lambda_overflow_gate='off'; "
+            "allowed value is 'off', got %r" % (lambda_gate,))
+    rho_gate = str(alm.get("rho_overflow_gate", "off"))
+    if rho_gate not in ("off", "ov", "delta", "gamma"):
+        raise ValueError(
+            "alm.wl_dual='none' allows alm.rho_overflow_gate only in "
+            "{'off', 'ov', 'delta', 'gamma'}, got %r"
+            % (rho_gate,))
+    if str(alm.get("tail_gamma_cadence", "outer")) == "inner":
+        raise ValueError(
+            "alm.wl_dual='none' requires alm.tail_gamma_cadence='outer', "
+            "got 'inner'")
+    try:
+        inner_steps = int(alm.get("inner_steps", 20))
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.inner_steps must be 1 when alm.wl_dual='none', got %r"
+            % (alm.get("inner_steps"),))
+    if inner_steps != 1:
+        raise ValueError(
+            "alm.inner_steps must be 1 when alm.wl_dual='none', got %r"
+            % (alm.get("inner_steps", 20),))
+    try:
+        inner_steps_max = int(alm.get("inner_steps_max", inner_steps))
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.inner_steps_max must be 1 when alm.wl_dual='none', got %r"
+            % (alm.get("inner_steps_max"),))
+    if inner_steps_max != 1:
+        raise ValueError(
+            "alm.inner_steps_max must be 1 when alm.wl_dual='none', got %r"
+            % (alm.get("inner_steps_max", inner_steps),))
+    schedule = str(alm.get("inner_schedule", "const"))
+    if schedule not in ("const", "two_phase"):
+        raise ValueError(
+            "alm.inner_schedule must be 'const' or 'two_phase', got %r"
+            % (schedule,))
+    if schedule == "two_phase":
+        try:
+            hi = int(alm.get("inner_steps_hi", inner_steps))
+            lo = int(alm.get("inner_steps_lo", inner_steps))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "alm.inner_steps_hi/inner_steps_lo must both be 1 when "
+                "alm.wl_dual='none', got hi=%r lo=%r"
+                % (alm.get("inner_steps_hi", inner_steps),
+                   alm.get("inner_steps_lo", inner_steps)))
+        if hi != 1 or lo != 1:
+            raise ValueError(
+                "alm.inner_steps_hi/inner_steps_lo must both be 1 when "
+                "alm.wl_dual='none', got hi=%r lo=%r" % (hi, lo))
+    return wl_dual
+
+
 def tail_eq_slack(mu_w, side_mass, opposite_mass_on_side):
     """F3(b): the EXACT residual the ±μw side identity can carry at finite γ.
 
@@ -70,6 +136,29 @@ class PlaceObjALM(nn.Module):
         self.op_collections = op_collections
         alm = _alm_cfg(params)
         self.alm = alm
+
+        self.wl_dual = validate_wl_dual_config(alm)
+        self.gamma_source = str(alm.get("gamma_source", "frozen_table"))
+        if self.gamma_source not in ("frozen_table", "analytic"):
+            raise ValueError(
+                "alm.gamma_source must be 'frozen_table' or 'analytic', got %r"
+                % (self.gamma_source,))
+        try:
+            self.gamma_t_scale = float(alm.get("gamma_t_scale", 1.0))
+        except (TypeError, ValueError):
+            raise ValueError(
+                "alm.gamma_t_scale must be a finite float > 0, got %r"
+                % (alm.get("gamma_t_scale"),))
+        if not (math.isfinite(self.gamma_t_scale)
+                and self.gamma_t_scale > 0.0):
+            raise ValueError(
+                "alm.gamma_t_scale must be a finite float > 0, got %r"
+                % (alm.get("gamma_t_scale"),))
+        _p7_log = alm.get("p7_log", 0)
+        if _p7_log not in (0, 1):
+            raise ValueError(
+                "alm.p7_log must be 0 or 1, got %r" % (_p7_log,))
+        self.p7_log = int(_p7_log)
 
         if alm.get("density_kernel", "footprint_triangle") != "footprint_triangle":
             raise ValueError(
@@ -653,6 +742,16 @@ class PlaceObjALM(nn.Module):
         self.net_weights = data_collections.net_weights
         self.flat_netpin = data_collections.flat_net2pin_map
         self.netpin_start = data_collections.flat_net2pin_start_map
+        self.p7_net_mask_deg2 = None
+        self.p7_net_mask_deg3_5 = None
+        if self.p7_log:
+            counts = self.netpin_start[1:] - self.netpin_start[:-1]
+            logged_mask = data_collections.net_mask_all != 0
+            self.p7_net_mask_deg2 = (logged_mask & (counts == 2)).to(
+                dtype=data_collections.net_mask_all.dtype)
+            self.p7_net_mask_deg3_5 = (
+                logged_mask & (counts >= 3) & (counts <= 5)).to(
+                    dtype=data_collections.net_mask_all.dtype)
 
         self.s_net = torch.ones_like(self.net_weights)
         if self.span_floor_cfg["span_floor_mode"] == "tsrf":
@@ -1945,10 +2044,20 @@ class PlaceObjALM(nn.Module):
         return base * coef
 
     def rho_from_wa_gamma(self, overflow, rho_end, gamma):
-        t = self.wa_gamma_t(overflow, gamma, self.bin_size_x, self.bin_size_y)
+        t = self.gamma_t_scale * self.wa_gamma_t(
+            overflow, gamma, self.bin_size_x, self.bin_size_y)
         t_min = 1.0 / max(float(rho_end), 1e-18)
         t = max(float(t), t_min, 1e-12)
         return 1.0 / t, t
+
+    def resolve_tail_gamma(self, overflow, gamma=None):
+        """Resolve LSE-tail gamma; gamma_t_scale never applies to this path."""
+        if self.gamma_source == "analytic":
+            gamma_base = (float(gamma) if gamma is not None
+                          else float(getattr(self.params, "gamma", 4.0)))
+            return self.wa_gamma_t(
+                overflow, gamma_base, self.bin_size_x, self.bin_size_y)
+        return gamma_tail_from_overflow(float(overflow))
 
     @staticmethod
     def rho_from_overflow_progress(overflow, ov0, stop_ov, rho0, rho_end):
@@ -2338,11 +2447,11 @@ class PlaceObjALM(nn.Module):
         on the identical tensor, so the default path is byte-for-byte
         unchanged.
         """
-        # F2: o0 γ from the frozen table.  Do not call set_tail_overflow
+        # F2: o0 gamma from the configured source.  Do not call set_tail_overflow
         # here (F3(d) is once-per-outer in ALMPlace).  tail_ov is None, so
         # tail_mu_current already doses ov=1.0.
         if self.tail_mode != "off":
-            self.set_gamma_tail(gamma_tail_from_overflow(1.0))
+            self.set_gamma_tail(self.resolve_tail_gamma(1.0))
         pin_pos = self.pin_pos_op(pos)
         wl, _d = self._wirelength_term(
             pin_pos, torch.zeros_like(self.lam), self.rho_net)

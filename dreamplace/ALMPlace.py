@@ -203,7 +203,7 @@ def schedule_tail_for_outer(model, outer, ov):
         raise RuntimeError(
             "ALM tail set_tail_overflow this outer = %d, want 1 (after call)"
             % model._tail_ov_set_count_this_outer)
-    model.set_gamma_tail(wa_gamma_schedule.gamma_tail_from_overflow(ov))
+    model.set_gamma_tail(model.resolve_tail_gamma(ov))
     if getattr(model, "tail_dual", "off") == "entropy":
         model.tail_dual_pending = True
     mu_now = model.tail_mu_current()
@@ -303,6 +303,50 @@ def reset_nesterov_momentum(optimizer):
     group["obj_eval_count"] = 0
 
 
+def p7_lam_sat_frac(model):
+    """Degree-2 (net, axis) saturation on the per-pin lambda kernel tensor."""
+    if model.wl_dual == "none":
+        return 0.0
+    mask = model.p7_net_mask_deg2 != 0
+    n_deg2 = int(mask.sum())
+    if n_deg2 == 0:
+        return 0.0
+    lam = model.lam
+    num_pins = lam.numel() // 2
+    counts = (model.netpin_start[1:] - model.netpin_start[:-1]).to(
+        dtype=torch.int64)
+    n_nets = int(counts.numel())
+    net_of_pin = torch.repeat_interleave(
+        torch.arange(n_nets, device=lam.device, dtype=torch.int64), counts)
+    flat_netpin = model.flat_netpin.long()
+    weights = model.moreau_op.net_weights.to(
+        dtype=lam.dtype, device=lam.device)
+    saturated = 0
+    for offset in (0, num_pins):
+        pin_abs = lam[offset:offset + num_pins][flat_netpin].abs()
+        net_absmax = torch.zeros(
+            n_nets, dtype=lam.dtype, device=lam.device)
+        net_absmax.scatter_reduce_(
+            0, net_of_pin, pin_abs, reduce="amax", include_self=True)
+        saturated += int((net_absmax[mask] >= 0.9 * weights[mask]).sum())
+    return float(saturated) / float(2 * n_deg2)
+
+
+def log_p7_outer(model, pos, hpwl_ops, gp_wall_start, outer):
+    """P7-only metrics; no objective/gradient evaluation is performed here."""
+    with torch.no_grad():
+        pin_pos = model.pin_pos_op(pos)
+        hpwl_deg2 = float(hpwl_ops[0](pin_pos))
+        hpwl_deg3_5 = float(hpwl_ops[1](pin_pos))
+        lam_sat_frac = p7_lam_sat_frac(model)
+    gp_wall_s = time.time() - gp_wall_start
+    logging.info(
+        "P7 outer %d eval_count=%d gp_wall_s=%.6f hpwl_deg2=%g "
+        "hpwl_deg3_5=%g lam_sat_frac=%g opt_evals=%d" %
+        (outer, int(model._p7_eval_count), gp_wall_s, hpwl_deg2,
+         hpwl_deg3_5, lam_sat_frac, int(model._p7_opt_evals)))
+
+
 class ALMPlace(BasicPlace.BasicPlace):
     def __init__(self, params, placedb, timer):
         super(ALMPlace, self).__init__(params, placedb, timer)
@@ -315,10 +359,37 @@ class ALMPlace(BasicPlace.BasicPlace):
             os.environ.get("ALM_DEBUG", "0") == "1")
 
         if params.global_place_flag:
+            gp_wall_start = (time.time()
+                             if alm.get("p7_log", 0) == 1 else None)
             model = PlaceObjALM.PlaceObjALM(
                 params, placedb, self.data_collections, self.op_collections
             ).to(self.data_collections.pos[0].device)
             eplace = model.density_model == "eplace"
+
+            p7_hpwl_ops = None
+            if model.p7_log:
+                original_obj_and_grad_fn = model.obj_and_grad_fn
+                model._p7_eval_count = 0
+                model._p7_opt_evals = 0
+
+                def counted_obj_and_grad_fn(pos):
+                    model._p7_eval_count += 1
+                    return original_obj_and_grad_fn(pos)
+
+                model.obj_and_grad_fn = counted_obj_and_grad_fn
+                p7_hpwl_ops = (
+                    BasicPlace.hpwl.HPWL(
+                        flat_netpin=model.flat_netpin,
+                        netpin_start=model.netpin_start,
+                        net_weights=model.net_weights,
+                        net_mask=model.p7_net_mask_deg2,
+                        algorithm='net-by-net'),
+                    BasicPlace.hpwl.HPWL(
+                        flat_netpin=model.flat_netpin,
+                        netpin_start=model.netpin_start,
+                        net_weights=model.net_weights,
+                        net_mask=model.p7_net_mask_deg3_5,
+                        algorithm='net-by-net'))
 
             if int(getattr(model, "moreau_side_k", 1)) != 1:
                 logging.info("ALM moreau_side_k=%d" % int(model.moreau_side_k))
@@ -572,7 +643,17 @@ class ALMPlace(BasicPlace.BasicPlace):
             if params.plot_flag and gp_plot_interval > 0:
                 self.plot(params, placedb, gp_iter[0],
                           pos.data.clone().cpu().numpy())
+            if model.p7_log:
+                p7_prev_outer = -1
             for outer in range(outer_rounds):
+                if model.p7_log:
+                    if p7_prev_outer >= 0:
+                        log_p7_outer(
+                            model, pos, p7_hpwl_ops, gp_wall_start,
+                            p7_prev_outer)
+                    model._p7_eval_count = 0
+                    model._p7_opt_evals = 0
+                    p7_prev_outer = outer
                 if not eplace:
                     model.refresh_cap_anchor(pos, outer=outer)
                     # R14 spec 2.6: mu for THIS round uses the PREVIOUS round's
@@ -612,17 +693,31 @@ class ALMPlace(BasicPlace.BasicPlace):
                 # Phase 4 F1: rebuild FLUTE trees for STWL nets (CPU, per outer).
                 if getattr(model, 'stwl_mode', 'off') != 'off':
                     model.rebuild_stwl(pos)
-                obj_i, grad_i, phi_trace, inner_used, map_end = self._inner_solve(
-                    pos, model, optimizer, placedb, eps_used, inner_steps_k,
-                    params=params, gp_iter_ref=gp_iter,
-                    gp_plot_interval=gp_plot_interval,
-                    gp_plot_scope=gp_plot_scope,
-                    trace_outer=(outer if outer < getattr(
-                        model, 'inner_trace_rounds', 0) else -1))
-                inner_converged = (inner_used < inner_steps_k) or (map_end <= eps_used)
-                logging.info(
-                    "ALM inner-exit outer=%d used=%d map_end=%g eps=%g converged=%d" %
-                    (outer, inner_used, map_end, eps_used, int(inner_converged)))
+                if model.wl_dual == "none":
+                    if model.p7_log:
+                        _p7_c0 = optimizer.param_groups[0]["obj_eval_count"]
+                    optimizer.step()
+                    if model.p7_log:
+                        model._p7_opt_evals += optimizer.param_groups[0]["obj_eval_count"] - _p7_c0
+                    obj_i = grad_i = None
+                    phi_trace = []
+                    inner_used = 1
+                    map_end = None
+                    inner_converged = False
+                else:
+                    obj_i, grad_i, phi_trace, inner_used, map_end = self._inner_solve(
+                        pos, model, optimizer, placedb, eps_used, inner_steps_k,
+                        params=params, gp_iter_ref=gp_iter,
+                        gp_plot_interval=gp_plot_interval,
+                        gp_plot_scope=gp_plot_scope,
+                        trace_outer=(outer if outer < getattr(
+                            model, 'inner_trace_rounds', 0) else -1))
+                    inner_converged = ((inner_used < inner_steps_k)
+                                       or (map_end <= eps_used))
+                    logging.info(
+                        "ALM inner-exit outer=%d used=%d map_end=%g eps=%g converged=%d" %
+                        (outer, inner_used, map_end, eps_used,
+                         int(inner_converged)))
 
                 if params.plot_flag and gp_plot_interval > 0 and gp_plot_scope == "outer":
                     frame = outer + 1
@@ -634,41 +729,62 @@ class ALMPlace(BasicPlace.BasicPlace):
                     hpwl = float(self.op_collections.hpwl_op(pos))
                     overflow, max_den = model.overflow_metric(pos)
                     overflow_v = float(overflow.detach()) if torch.is_tensor(overflow) else float(overflow)
+                    if model.wl_dual == "none":
+                        interval = max(int(model.eplace_weight_interval or 0), 1)
+                        if 1 % interval == 0:
+                            mu_cap = getattr(model, 'mu_update_cap_per_outer', 0)
+                            do_mu_update = ((mu_cap == 0)
+                                            or (model.eplace_mu_iter < mu_cap))
+                            if (do_mu_update
+                                    and model.eplace_prev_hpwl is not None):
+                                model.update_density_weight_hpwl(
+                                    hpwl, model.eplace_prev_hpwl,
+                                    model.eplace_mu_iter)
+                                model.eplace_mu_iter += 1
+                            if do_mu_update:
+                                model.eplace_prev_hpwl = hpwl
+                            elif mu_cap > 0:
+                                logging.info(
+                                    "ALM mu-cap outer=%d updates=%d cap=%d" %
+                                    (outer, model.eplace_mu_iter, mu_cap))
 
-                rho_pin = model.rho_pin()
                 d = model.last_d
                 g = model.last_g
                 act = model.last_act
                 collapse_stats = None
-                if eplace:
-                    # Must run before λ ← ρ⊙d; z uses the λ that produced last_d.
-                    with torch.no_grad():
-                        pin_pos = model.pin_pos_op(pos)
-                        collapse_stats = model.collapse_frac_stats(pin_pos, d=d)
-                r_split = d - model.lam / rho_pin
-                hold_lam = False
-                if eplace and model.lambda_overflow_gate == "rising":
-                    if len(overflow_list) >= 2:
-                        ov_prev = float(overflow_list[-1])
-                        hold_lam = overflow_v >= ov_prev
-                        if hold_lam:
-                            logging.info(
-                                "ALM eplace lam hold (overflow rising) "
-                                "ov_prev=%g ov=%g" % (ov_prev, overflow_v))
-                if not hold_lam:
-                    model.lam = (rho_pin * d).clone()
-                    masked = model.net_mask == 0
-                    if bool(masked.any()):
-                        counts = model.netpin_start[1:] - model.netpin_start[:-1]
-                        pin_mask = torch.repeat_interleave(masked.to(d.dtype), counts)
-                        pin_mask = torch.cat([pin_mask, pin_mask])
-                        model.lam.mul_(1.0 - pin_mask)
-                    # Phase 4 F1: zero λ for STWL pins (prereg §2 step 5)
-                    _pm = getattr(model, '_stwl_pin_mask_gpu', None)
-                    if _pm is not None:
-                        model.lam[_pm.to(device=model.lam.device)] = 0.0
-                if model.tail_mode != "off":
-                    model.assert_mu_one_gated_lambda_zero()
+                rho_pin = model.rho_pin()
+                if model.wl_dual == "none":
+                    r_split = d
+                else:
+                    if eplace:
+                        # Must run before λ ← ρ⊙d; z uses the λ that produced last_d.
+                        with torch.no_grad():
+                            pin_pos = model.pin_pos_op(pos)
+                            collapse_stats = model.collapse_frac_stats(pin_pos, d=d)
+                    r_split = d - model.lam / rho_pin
+                    hold_lam = False
+                    if eplace and model.lambda_overflow_gate == "rising":
+                        if len(overflow_list) >= 2:
+                            ov_prev = float(overflow_list[-1])
+                            hold_lam = overflow_v >= ov_prev
+                            if hold_lam:
+                                logging.info(
+                                    "ALM eplace lam hold (overflow rising) "
+                                    "ov_prev=%g ov=%g" % (ov_prev, overflow_v))
+                    if not hold_lam:
+                        model.lam = (rho_pin * d).clone()
+                        masked = model.net_mask == 0
+                        if bool(masked.any()):
+                            counts = model.netpin_start[1:] - model.netpin_start[:-1]
+                            pin_mask = torch.repeat_interleave(masked.to(d.dtype), counts)
+                            pin_mask = torch.cat([pin_mask, pin_mask])
+                            model.lam.mul_(1.0 - pin_mask)
+                        # Phase 4 F1: zero λ for STWL pins (prereg §2 step 5)
+                        _pm = getattr(model, '_stwl_pin_mask_gpu', None)
+                        if _pm is not None:
+                            model.lam[_pm.to(device=model.lam.device)] = 0.0
+                    if model.tail_mode != "off":
+                        model.assert_mu_one_gated_lambda_zero()
 
                 if not eplace:
                     nu_max_t = torch.as_tensor(nu_max, dtype=act.dtype, device=act.device)
@@ -685,10 +801,15 @@ class ALMPlace(BasicPlace.BasicPlace):
                     cap_read = model.cap_eff if model.anchor_delta is not None else model.cap
                     zero_cap = float((cap_read <= 0).to(g.dtype).mul(torch.clamp(g, min=0)).sum() / max(model.A_mov, 1e-30))
                     anchor_l1, anchor_zero_bins = model.anchor_stats()
+                    if model.wl_dual == "none":
+                        eps_log = phi_log = "NA"
+                    else:
+                        eps_log = "%g" % eps
+                        phi_log = "%g" % phi_trace[-1]
                     logging.info(
-                        "ALM outer %d rho=%g sigma=%g eps=%g inner=%d Phi=%g HPWL=%g "
+                        "ALM outer %d rho=%g sigma=%g eps=%s inner=%d Phi=%s HPWL=%g "
                         "overflow=%g S_fc=%g max[g]+=%g zero_cap_mass=%g nu_capped=%s%s" %
-                        (outer, rho, sigma, eps, inner_used, phi_trace[-1], hpwl,
+                        (outer, rho, sigma, eps_log, inner_used, phi_log, hpwl,
                          overflow_v, s_fc, float(torch.clamp(g, min=0).max()),
                          zero_cap, nu_capped,
                          tail_log_suffix(model, overflow_v)))
@@ -700,9 +821,12 @@ class ALMPlace(BasicPlace.BasicPlace):
                             "ALM anchor outer=%d delta_l1_over_A_mov=%g cap_eff_zero_bins=%d" %
                             (outer, anchor_l1, anchor_zero_bins))
 
-                r1, r1_all = envelope_r1(model, r_split)
-                if r1_all is not None:
-                    logging.debug("ALM tail r1_all=%g" % r1_all)
+                if model.wl_dual == "none":
+                    r1 = r1_all = None
+                else:
+                    r1, r1_all = envelope_r1(model, r_split)
+                    if r1_all is not None:
+                        logging.debug("ALM tail r1_all=%g" % r1_all)
                 if eplace:
                     e_val = 0.0 if model.last_e is None else float(model.last_e)
                     t_bar = 1.0 / float(model.rho_bar)
@@ -710,25 +834,36 @@ class ALMPlace(BasicPlace.BasicPlace):
                     # R17-D1 diagnostic: never enters backward, only appended on
                     # the wa_like arm so the default line stays byte-identical.
                     precond_suffix = ""
-                    if (model.eplace_precond != "rho_scaled"
+                    if (model.wl_dual != "none"
+                            and model.eplace_precond != "rho_scaled"
                             and model.last_precond is not None):
                         pc = model.last_precond
                         precond_suffix = (
                             " precond=[%g,%g,%g]" %
                             (float(pc.min()), float(pc.median()), float(pc.max())))
+                    if model.wl_dual == "none":
+                        e_log = r1_log = phi_log = collapse_log = "NA"
+                    else:
+                        e_log = "%g" % e_val
+                        r1_log = "%g" % r1
+                        phi_log = "%g" % phi_trace[-1]
+                        collapse_log = "%g" % float(
+                            collapse_stats["collapse_frac"])
                     logging.info(
-                        "ALM outer %d rho=%g density_weight=%g E=%g HPWL=%g "
-                        "overflow=%g r1=%g inner=%d Phi=%g "
-                        "collapse_frac=%g t_bar=%g s_p50=%g%s%s" %
-                        (outer, rho, float(model.density_weight), e_val, hpwl,
-                         overflow_v, r1, inner_used, phi_trace[-1],
-                         float(collapse_stats["collapse_frac"]), t_bar, s_p50,
+                        "ALM outer %d rho=%g density_weight=%g E=%s HPWL=%g "
+                        "overflow=%g r1=%s inner=%d Phi=%s "
+                        "collapse_frac=%s t_bar=%g s_p50=%g%s%s" %
+                        (outer, rho, float(model.density_weight), e_log, hpwl,
+                         overflow_v, r1_log, inner_used, phi_log,
+                         collapse_log, t_bar, s_p50,
                          precond_suffix,
                          tail_log_suffix(model, overflow_v)))
                     if getattr(model, "tsrf", None) is not None:
                         logging.info(tsrf.format_log(
                             model.tsrf, outer, overflow_v, "%g"))
-                    self._log_massdiag(model, pos, rho_pin, d, collapse_stats)
+                    if model.wl_dual != "none":
+                        self._log_massdiag(
+                            model, pos, rho_pin, d, collapse_stats)
                     if model.rho_net_scale_anneal != "off":
                         # R19: p and the effective s_e spread in force during
                         # THIS round's solve (rho advances further down).
@@ -744,31 +879,42 @@ class ALMPlace(BasicPlace.BasicPlace):
                             "s_p90=%g s_max=%g rho=%g" %
                             (outer, model.rho_anneal_p, float(sq[0]),
                              float(sq[1]), float(model.s_net.max()), rho))
-                    residuals = {"r1": r1, "r2": 0.0, "r3": 0.0, "r4": 0.0}
+                    residuals = ({"r1": r1, "r2": 0.0, "r3": 0.0, "r4": 0.0}
+                                 if model.wl_dual != "none" else "NA")
                     kkt_declared = False
                     semantic_ok = overflow_v <= float(params.stop_overflow)
                     s_fc = 0.0
                 else:
-                    alpha = float(optimizer.param_groups[0]["lr"])
-                    mapping = self._gradient_mapping(pos, grad_i, alpha, placedb)
-                    bin_area = model.bin_area
-                    C_ref = max(abs(phi_trace[-1]), sigma0 * bin_area * bin_area, 1e-30)
-                    grad_wl_inf = model.wirelength_grad_inf(pos)
-                    F_ref = max(grad_wl_inf,
-                                sigma0 * bin_area * (model.A_mov / max(model.r, 1e-30)),
-                                1e-30)
-                    residuals = {
-                        "r1": r1,
-                        "r2": s_fc,
-                        "r3": float((model.nu * g).abs().max()) / C_ref,
-                        "r4": float(mapping.abs().max()) / F_ref,
-                    }
-                    kkt_ok = (
-                        residuals["r1"] <= kkt_tol and residuals["r2"] <= s_fc_tol
-                        and residuals["r3"] <= kkt_tol and residuals["r4"] <= kkt_tol)
-                    kkt_declared = bool(kkt_ok and not nu_capped)
-                    if nu_capped:
+                    if model.wl_dual == "none":
+                        residuals = "NA"
                         kkt_declared = False
+                    else:
+                        alpha = float(optimizer.param_groups[0]["lr"])
+                        mapping = self._gradient_mapping(
+                            pos, grad_i, alpha, placedb)
+                        bin_area = model.bin_area
+                        C_ref = max(
+                            abs(phi_trace[-1]),
+                            sigma0 * bin_area * bin_area, 1e-30)
+                        grad_wl_inf = model.wirelength_grad_inf(pos)
+                        F_ref = max(
+                            grad_wl_inf,
+                            sigma0 * bin_area *
+                            (model.A_mov / max(model.r, 1e-30)), 1e-30)
+                        residuals = {
+                            "r1": r1,
+                            "r2": s_fc,
+                            "r3": float((model.nu * g).abs().max()) / C_ref,
+                            "r4": float(mapping.abs().max()) / F_ref,
+                        }
+                        kkt_ok = (
+                            residuals["r1"] <= kkt_tol
+                            and residuals["r2"] <= s_fc_tol
+                            and residuals["r3"] <= kkt_tol
+                            and residuals["r4"] <= kkt_tol)
+                        kkt_declared = bool(kkt_ok and not nu_capped)
+                        if nu_capped:
+                            kkt_declared = False
                     semantic_ok = (overflow_v <= float(params.stop_overflow)
                                    and s_fc <= s_fc_tol)
 
@@ -785,7 +931,8 @@ class ALMPlace(BasicPlace.BasicPlace):
                             tail_force_mid_done = True
 
                 cur_metric = EvalMetrics.EvalMetrics(iteration)
-                cur_metric.objective = torch.tensor(phi_trace[-1])
+                if model.wl_dual != "none":
+                    cur_metric.objective = torch.tensor(phi_trace[-1])
                 cur_metric.hpwl = torch.tensor(hpwl)
                 cur_metric.overflow = torch.tensor([overflow_v])
                 cur_metric.max_density = max_den.detach().cpu() if torch.is_tensor(max_den) else torch.tensor([float(max_den)])
@@ -852,21 +999,23 @@ class ALMPlace(BasicPlace.BasicPlace):
                             (exit_reason, outer, hpwl, overflow_v))
                         break
 
-                history.append({
-                    "outer": outer, "rho": rho, "sigma": sigma, "eps": eps,
-                    "r1": residuals["r1"], "r3": residuals["r3"],
-                    "r4": residuals["r4"], "s_fc": s_fc,
-                })
-                inv = self._check_invariants(
-                    model, phi_trace, history, rho, rho0, rho_end, nu_max,
-                    not nu_ever_capped, kkt_tol, s_fc_tol)
-                invariant_violations.extend(inv)
-                if inv:
-                    logging.warning(
-                        "ALM invariant violations (%d): %s" %
-                        (len(inv), inv[:8]))
-                    if debug:
-                        raise RuntimeError("ALM invariant violated: %s" % inv)
+                if model.wl_dual != "none":
+                    history.append({
+                        "outer": outer, "rho": rho, "sigma": sigma, "eps": eps,
+                        "r1": residuals["r1"], "r3": residuals["r3"],
+                        "r4": residuals["r4"], "s_fc": s_fc,
+                    })
+                    inv = self._check_invariants(
+                        model, phi_trace, history, rho, rho0, rho_end, nu_max,
+                        not nu_ever_capped, kkt_tol, s_fc_tol)
+                    invariant_violations.extend(inv)
+                    if inv:
+                        logging.warning(
+                            "ALM invariant violations (%d): %s" %
+                            (len(inv), inv[:8]))
+                        if debug:
+                            raise RuntimeError(
+                                "ALM invariant violated: %s" % inv)
 
                 if not rho_frozen:
                     if eplace and model.rho_overflow_gate == "ov":
@@ -961,9 +1110,14 @@ class ALMPlace(BasicPlace.BasicPlace):
                             r_now = float(r_split.abs().max())
                             factor, thr = algencan_rho_factor(
                                 r_now, split_prev, theta, kappa_rho_max)
-                            logging.info(
-                                "ALM rho algencan factor=%g r_split=%g thr=%g" %
-                                (factor, r_now, thr))
+                            if model.wl_dual == "none":
+                                logging.info(
+                                    "ALM rho algencan factor=%g "
+                                    "r_split=NA thr=NA" % factor)
+                            else:
+                                logging.info(
+                                    "ALM rho algencan factor=%g r_split=%g thr=%g" %
+                                    (factor, r_now, thr))
                         elif inner_used >= inner_steps_k and overflow_v <= 4.0 * float(params.stop_overflow):
                             # D19: legacy parks rho here forever once eps is unreachable
                             # (inner always spends its budget), so rho_end is never met
@@ -1030,7 +1184,9 @@ class ALMPlace(BasicPlace.BasicPlace):
                             model.set_sigma(sigma)
                     feas_prev = feas_l1
 
-                if (not eplace) or model.inner_eps_mode == "birgin":
+                if (model.wl_dual != "none"
+                        and ((not eplace)
+                             or model.inner_eps_mode == "birgin")):
                     # R18-A: same recursion in both arms; "birgin" simply stops
                     # gating it on the PHR branch (BUG-1: under eplace the
                     # legacy gate left eps pinned at eps0 forever).
@@ -1195,6 +1351,9 @@ class ALMPlace(BasicPlace.BasicPlace):
                 exit_reason = "budget"
                 iteration += 1
 
+            if model.p7_log and p7_prev_outer >= 0:
+                log_p7_outer(
+                    model, pos, p7_hpwl_ops, gp_wall_start, p7_prev_outer)
             logging.info("ALM GP finished reason=%s upgrades rho/sigma=%d/%d" %
                          (exit_reason, rho_upgrades, sigma_upgrades))
 
@@ -1353,7 +1512,11 @@ class ALMPlace(BasicPlace.BasicPlace):
         map_end = float("inf")
         for _inner in range(inner_steps):
             used += 1
+            if getattr(model, "p7_log", 0):
+                _p7_c0 = optimizer.param_groups[0]["obj_eval_count"]
             optimizer.step()
+            if getattr(model, "p7_log", 0):
+                model._p7_opt_evals += optimizer.param_groups[0]["obj_eval_count"] - _p7_c0
             obj, grad = model.obj_and_grad_fn(pos)
             phi = float(obj.detach())
             accepted = phi <= phi_trace[-1] + self._phi_slack(phi_trace[-1])
@@ -1458,7 +1621,11 @@ class ALMPlace(BasicPlace.BasicPlace):
         _mu_cap_logged = False
         for _inner in range(budget):
             used += 1
+            if getattr(model, "p7_log", 0):
+                _p7_c0 = optimizer.param_groups[0]["obj_eval_count"]
             optimizer.step()
+            if getattr(model, "p7_log", 0):
+                model._p7_opt_evals += optimizer.param_groups[0]["obj_eval_count"] - _p7_c0
             if used % interval == 0:
                 _do_mu_update = ((mu_cap == 0)
                                  or (model.eplace_mu_iter < mu_cap))
@@ -1484,8 +1651,7 @@ class ALMPlace(BasicPlace.BasicPlace):
                 ov_t, _ = model.overflow_metric(pos)
                 ov_t = (float(ov_t.detach()) if torch.is_tensor(ov_t)
                         else float(ov_t))
-                model.set_gamma_tail(
-                    wa_gamma_schedule.gamma_tail_from_overflow(ov_t))
+                model.set_gamma_tail(model.resolve_tail_gamma(ov_t))
             obj, grad = model.obj_and_grad_fn(pos)
             phi_trace.append(float(obj.detach()))
             alpha = float(optimizer.param_groups[0]["lr"])
