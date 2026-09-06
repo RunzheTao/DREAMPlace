@@ -21,6 +21,7 @@ add_subdirectory(stwl_moreau)
 add_subdirectory(alm_tail_geometry)
 add_subdirectory(greedy_legalize)
 add_subdirectory(abacus_legalize)
+add_subdirectory(abacus_rs_legalize)
 # detailed placement operators
 add_subdirectory(global_swap)
 add_subdirectory(independent_set_matching)

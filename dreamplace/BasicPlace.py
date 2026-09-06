@@ -410,6 +410,10 @@ class BasicPlace(nn.Module):
             params, placedb, self.data_collections, self.device)
         # legalization
         if len(placedb.regions) > 0:
+            if getattr(params, "lg_engine", "default") == "abacus_rs":
+                logging.error(
+                    "lg_engine=abacus_rs does not support fence regions; "
+                    "using the existing multi-fence legalization path")
             self.op_collections.legalize_op, self.op_collections.individual_legalize_op = self.build_multi_fence_region_legalization(
             params, placedb, self.data_collections, self.device)
         else:
@@ -761,8 +765,75 @@ class BasicPlace(nn.Module):
             num_terminal_NIs=placedb.num_terminal_NIs,
             num_filler_nodes=placedb.num_filler_nodes)
 
+        lg_engine = getattr(params, "lg_engine", "default")
+        ars = None
+        if lg_engine == "abacus_rs":
+            try:
+                import dreamplace.ops.abacus_rs_legalize.abacus_rs_legalize as abacus_rs_legalize
+                ars = abacus_rs_legalize.AbacusRSLegalize(
+                    node_size_x=data_collections.node_size_x,
+                    node_size_y=data_collections.node_size_y,
+                    node_weights=data_collections.num_pins_in_nodes,
+                    flat_region_boxes=data_collections.flat_region_boxes,
+                    flat_region_boxes_start=data_collections.flat_region_boxes_start,
+                    node2fence_region_map=data_collections.node2fence_region_map,
+                    row_boxes=torch.from_numpy(placedb.rows),
+                    xl=placedb.xl,
+                    yl=placedb.yl,
+                    xh=placedb.xh,
+                    yh=placedb.yh,
+                    site_width=placedb.site_width,
+                    row_height=placedb.row_height,
+                    num_bins_x=1,
+                    num_bins_y=64,
+                    num_movable_nodes=placedb.num_movable_nodes,
+                    num_terminal_NIs=placedb.num_terminal_NIs,
+                    num_filler_nodes=placedb.num_filler_nodes)
+            except (ImportError, OSError) as error:
+                logging.error(
+                    "lg_engine=abacus_rs is unavailable (%s); falling back "
+                    "to greedy+abacus legalization", error)
+
         def build_legalization_op(pos):
             logging.info("Start legalization")
+            if lg_engine == "abacus_rs" and ars is not None:
+                pos1 = ml(pos, pos)
+                tt = time.time()
+                # Isolate the fallback input even if a faulty extension or a
+                # test double mutates either argument before returning None.
+                pos2 = ars(pos1.clone(), pos1.clone())
+                logging.info("AbacusRS legalization takes %.3f ms", (time.time() - tt) * 1000.0)
+                if pos2 is not None:
+                    stats = ars.last_stats
+                    logging.info(
+                        "AbacusRS stats: moved cells %d, max disp %.6g h, mean disp %.6g h, rows_tried_mean %.6g, rows_expanded_beyond_kmax %d",
+                        stats["moved_cells"], stats["max_disp_h"],
+                        stats["mean_disp_h"], stats["rows_tried_mean"],
+                        stats["rows_expanded_beyond_kmax"])
+                    legal = self.op_collections.legality_check_op(pos2)
+                    if legal:
+                        return pos2
+                    logging.error("legality check failed in AbacusRS legalization; falling back to greedy+abacus")
+                else:
+                    logging.error("AbacusRS legalization returned no result; falling back to greedy+abacus")
+
+                pos2 = gl(pos1, pos1)
+                legal = self.op_collections.legality_check_op(pos2)
+                if not legal:
+                    logging.error("legality check failed in greedy legalization, " \
+                        "return illegal results after greedy legalization.")
+                    return pos2
+                if params.abacus_legalize_flag:
+                    pos3 = al(pos1, pos2)
+                    legal = self.op_collections.legality_check_op(pos3)
+                    if not legal:
+                        logging.error("legality check failed in abacus legalization, " \
+                            "return legal results after greedy legalization.")
+                        return pos2
+                    return pos3
+                else:
+                    return pos2
+
             pos1 = ml(pos, pos)
             pos2 = gl(pos1, pos1)
             legal = self.op_collections.legality_check_op(pos2)
