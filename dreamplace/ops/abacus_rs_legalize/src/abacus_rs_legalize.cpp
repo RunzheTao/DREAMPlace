@@ -1181,7 +1181,8 @@ void place_multi_row_cells(const std::vector<MultiRowCell>& cells,
     if (max_start < 0) {
       throw std::runtime_error(
           "no multi-row placement can accommodate cell id " +
-          std::to_string(cell.id) + ": cell is taller than the die");
+          std::to_string(cell.id) + " row_span " +
+          std::to_string(cell.row_span) + ": cell is taller than the die");
     }
     const double clamped_y = clamp_value(cell.y1, yl, yl + max_start * row_height);
     const double row_ratio = (clamped_y - yl) / row_height;
@@ -1248,7 +1249,8 @@ void place_multi_row_cells(const std::vector<MultiRowCell>& cells,
     if (!best.feasible) {
       throw std::runtime_error(
           "no multi-row placement can accommodate cell id " +
-          std::to_string(cell.id));
+          std::to_string(cell.id) + " row_span " +
+          std::to_string(cell.row_span));
     }
 
     x[cell.id] = static_cast<T>(best.x);

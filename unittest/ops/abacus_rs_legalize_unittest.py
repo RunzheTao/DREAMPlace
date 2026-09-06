@@ -297,9 +297,114 @@ class AbacusRSLegalizeOpTest(unittest.TestCase):
             result = op(initial, initial)
         self.assertIsNone(result)
         torch.testing.assert_close(initial, before, rtol=0, atol=0)
-        matching = [message for message in captured.output
-                    if "no multi-row placement can accommodate cell id 0" in message]
-        self.assertEqual(len(matching), 1)
+        self.assertEqual(len(captured.output), 1)
+        self.assertRegex(
+            captured.output[0],
+            r"no multi-row placement can accommodate cell id 0 row_span 2")
+
+    def test_multi_row_cell_taller_than_die_reports_id_and_row_span(self):
+        dtype = np.float64
+        size_x = np.array([1], dtype=dtype)
+        size_y = np.array([3], dtype=dtype)
+        initial = torch.from_numpy(np.array([0, 0], dtype=dtype))
+        before = initial.clone()
+        op = make_op(size_x, size_y, 0, 0, 1, 2, 1, 1, 1)
+        with self.assertLogs(level="WARNING") as captured:
+            result = op(initial, initial)
+        self.assertIsNone(result)
+        torch.testing.assert_close(initial, before, rtol=0, atol=0)
+        self.assertEqual(len(captured.output), 1)
+        self.assertRegex(
+            captured.output[0],
+            r"no multi-row placement can accommodate cell id 0 row_span 3"
+            r": cell is taller than the die")
+
+    def test_multi_row_competition_respects_partial_height_fixed_obstacle(self):
+        dtype = np.float64
+        size_x = np.array([3, 3, 1], dtype=dtype)
+        size_y = np.array([2, 2, 0.5], dtype=dtype)
+        # Fixed node 2 projects [4,5] only onto non-bottom row 1 because its
+        # y interval is [1.25,1.75].  Thus a two-row cell sees common intervals
+        # [0,4] and [5,10].  Node 0 starts at x=5 and takes [5,8]; subtracting
+        # that leaves [8,10], too short for node 1, so node 1 clamps to x=1 in
+        # [0,4] instead of retaining its preferred x=5.
+        initial = torch.from_numpy(np.array(
+            [5, 5, 4, 0, 0, 1.25], dtype=dtype))
+        op = make_op(size_x, size_y, 0, 0, 10, 3, 1, 1, 2)
+        result = op(initial, initial)
+        self.assertIsNotNone(result)
+        np.testing.assert_array_equal(
+            result.numpy(), np.array([5, 1, 4, 0, 0, 1.25], dtype=dtype))
+        assert_legal(self, result, size_x, size_y, 2, 3,
+                     0, 0, 10, 3, 1, 1)
+
+    def test_multi_row_uses_intersection_of_gapped_subrows(self):
+        dtype = np.float64
+        size_x = np.array([3], dtype=dtype)
+        size_y = np.array([2], dtype=dtype)
+        # Rows have gaps: [0,6] U [7,10] and [0,5] U [7,10].  Their only
+        # common intervals are [0,5] and [7,10].  For width 3 and desired x=5,
+        # the left interval clamps to x=2 (distance 3), while x=7 has distance
+        # 2, so the exact two-row result is x=7.
+        row_boxes = np.array([
+            [0, 0, 6, 1],
+            [7, 0, 10, 1],
+            [0, 1, 5, 2],
+            [7, 1, 10, 2],
+        ], dtype=dtype)
+        initial = torch.from_numpy(np.array([5, 0], dtype=dtype))
+        op = make_op(size_x, size_y, 0, 0, 10, 2, 1, 1, 1,
+                     row_boxes=row_boxes)
+        result = op(initial, initial)
+        self.assertIsNotNone(result)
+        np.testing.assert_array_equal(
+            result.numpy(), np.array([7, 0], dtype=dtype))
+        assert_legal(self, result, size_x, size_y, 1, 1,
+                     0, 0, 10, 2, 1, 1)
+
+    def test_three_row_cell_at_die_top_clamps_to_last_start_row(self):
+        dtype = np.float64
+        size_x = np.array([2], dtype=dtype)
+        size_y = np.array([3], dtype=dtype)
+        # A six-row die permits starts 0..(6-3)=3.  The y=4.8 seed therefore
+        # clamps to start row 3 before rounding; x=1 is already site aligned.
+        initial = torch.from_numpy(np.array([1, 4.8], dtype=dtype))
+        op = make_op(size_x, size_y, 0, 0, 10, 6, 1, 1, 1)
+        result = op(initial, initial)
+        self.assertIsNotNone(result)
+        np.testing.assert_array_equal(
+            result.numpy(), np.array([1, 3], dtype=dtype))
+        assert_legal(self, result, size_x, size_y, 1, 1,
+                     0, 0, 10, 6, 1, 1)
+
+    def test_multi_row_equal_cost_ring_prefers_lower_start_deterministically(self):
+        dtype = np.float64
+        size_x = np.array([2], dtype=dtype)
+        size_y = np.array([2], dtype=dtype)
+        # Start row 2 has no common interval: [0,2] intersects [3,5] empty.
+        # In the |r-2|=1 ring, lower start 1 gives x=0 and upper start 3 gives
+        # x=3.  From desired (1.5,2), both have horizontal cost 2.25 and
+        # vertical cost 1, so the lower candidate encountered first wins:
+        # exact result (0,1), identically on both invocations.
+        row_boxes = np.array([
+            [0, 0, 5, 1],
+            [0, 1, 2, 2],
+            [0, 2, 2, 3],
+            [3, 3, 5, 4],
+            [3, 4, 5, 5],
+        ], dtype=dtype)
+        initial = torch.from_numpy(np.array([1.5, 2], dtype=dtype))
+        op = make_op(size_x, size_y, 0, 0, 5, 5, 1, 1, 1,
+                     row_boxes=row_boxes)
+        result = op(initial, initial)
+        repeat = op(initial, initial)
+        self.assertIsNotNone(result)
+        self.assertIsNotNone(repeat)
+        expected = np.array([0, 1], dtype=dtype)
+        np.testing.assert_array_equal(result.numpy(), expected)
+        torch.testing.assert_close(result, repeat, rtol=0, atol=0)
+        assert_legal(self, result, size_x, size_y, 1, 1,
+                     0, 0, 5, 5, 1, 1)
 
     def test_non_integral_movable_height_is_counted_as_obstacle(self):
         dtype = np.float64
