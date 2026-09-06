@@ -5,6 +5,7 @@
 
 import logging
 import math
+import numbers
 
 import torch
 from torch.autograd import Function
@@ -174,14 +175,18 @@ class AbacusRSLegalize(object):
             logging.warning("AbacusRS received an invalid integer map tensor; falling back")
             return None
         if (row_boxes.dim() != 1 or row_boxes.dtype != pos.dtype or
-                row_boxes.numel() == 0 or row_boxes.numel() % 4 != 0):
+                row_boxes.numel() == 0 or row_boxes.numel() % 4 != 0 or
+                row_boxes.numel() > 2147483647):
             logging.warning("AbacusRS requires nonempty [xl,yl,xh,yh] row boxes; falling back")
             return None
-        if (self.num_movable_nodes < 0 or self.num_terminal_NIs < 0 or
-                self.num_filler_nodes < 0 or
+        counts = (self.num_movable_nodes, self.num_terminal_NIs,
+                  self.num_filler_nodes, self.num_bins_x, self.num_bins_y)
+        if (any(not isinstance(value, numbers.Integral) or
+                value < 0 or value > 2147483647
+                for value in counts) or
                 total_nodes - self.num_terminal_NIs - self.num_filler_nodes <
                 self.num_movable_nodes):
-            logging.warning("AbacusRS received inconsistent node counts; falling back")
+            logging.warning("AbacusRS received inconsistent or out-of-range counts; falling back")
             return None
         scalars = (self.xl, self.yl, self.xh, self.yh,
                    self.site_width, self.row_height)
@@ -251,7 +256,24 @@ class AbacusRSLegalize(object):
             "rows_tried_max": int(values[4]),
             "handled_cells": int(values[5]),
             "rows_expanded_beyond_kmax": int(values[6]),
+            "segment_prune_checks": int(values[7]),
+            "old_prunes": int(values[8]),
+            "new_prunes": int(values[9]),
+            "side_closures": int(values[10]),
+            "degraded_trials": int(values[11]),
+            "infeasible_fast_skips": int(values[12]),
         }
+        logging.info(
+            "AbacusRS segment search stats: checks %d, old_prunes %d, "
+            "new_prunes %d, side_closures %d, degraded_trials %d, "
+            "infeasible_fast_skips %d",
+            self.last_stats["segment_prune_checks"],
+            self.last_stats["old_prunes"],
+            self.last_stats["new_prunes"],
+            self.last_stats["side_closures"],
+            self.last_stats["degraded_trials"],
+            self.last_stats["infeasible_fast_skips"],
+        )
         return result.to(original_device)
 
     def __call__(self, init_pos, pos):

@@ -4,6 +4,7 @@
  */
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <limits>
 #include <numeric>
@@ -21,7 +22,9 @@ namespace {
 
 constexpr double kTol = 1.0e-9;
 constexpr double kTypeTol = 1.0e-6;
-constexpr long double kCompareTol = 1.0e-9L;
+// This is only a site-snap guard.  Candidate costs deliberately have no
+// tolerance: their ordering is a strict lexicographic total order below.
+constexpr double kSnapTol = 1.0e-9;
 constexpr int kMaxRows = 64;
 
 struct Cell {
@@ -32,11 +35,16 @@ struct Cell {
 };
 
 struct Cluster {
-  long double x = 0;
-  long double e = 0;
-  long double q = 0;
-  long double s2 = 0;
-  long double width = 0;
+  double x = 0;
+  double e = 0;
+  double mean = 0;
+  double m2 = 0;
+  double width = 0;
+  // Maximum |x_i-segment.xl| over the cells represented by this cluster.
+  // Together with width it gives a conservative bound for every adjusted
+  // desired coordinate used by the Chan recurrence; see cluster_span().
+  double max_abs_local = 0;
+  std::size_t members = 0;
   int head = -1;
   int tail = -1;
 };
@@ -46,20 +54,40 @@ struct Segment {
   double xh = 0;
   double used_width = 0;
   std::vector<Cluster> clusters;
+  // O(1) aggregate upper bounds used before a candidate trial exists.  The
+  // maximum is deliberately monotone; cluster_cost_upper is widened outward
+  // when a committed trial replaces its merged suffix.
+  std::size_t cell_count = 0;
+  double max_abs_local = 0;
+  double cluster_cost_upper = 0;
 };
 
 struct Row {
   std::vector<std::pair<double, double>> subrows;
   std::vector<Segment> segments;
+  // Row-wide monotone envelopes.  max_segment_length is initialized after
+  // the static segment geometry is built; every other field is changed only
+  // after a committed insertion and never decreases.  Thus each one remains
+  // an O(1) upper bound for the corresponding aggregate of every segment.
+  std::size_t max_cell_count = 0;
+  double max_abs_local = 0;
+  double max_used_width = 0;
+  double max_segment_length = 0;
+  double max_cluster_cost_upper = 0;
 };
 
 struct Trial {
   bool feasible = false;
-  long double cost = std::numeric_limits<long double>::infinity();
+  double cost = std::numeric_limits<double>::infinity();
   Cluster cluster;
   std::size_t remove_count = 0;
   int row = -1;
   int segment = -1;
+  int row_order = -1;
+  double horizontal_new_cost = 0;
+  double horizontal_old_cost = 0;
+  double horizontal_old_cost_lower = 0;
+  double vertical_cost = 0;
 };
 
 struct AbacusRSStats {
@@ -70,50 +98,154 @@ struct AbacusRSStats {
   std::uint64_t rows_tried_max = 0;
   std::uint64_t handled_cells = 0;
   std::uint64_t rows_expanded_beyond_kmax = 0;
+  std::uint64_t segment_prune_checks = 0;
+  std::uint64_t old_prunes = 0;
+  std::uint64_t new_prunes = 0;
+  std::uint64_t side_closures = 0;
+  std::uint64_t degraded_trials = 0;
+  std::uint64_t infeasible_fast_skips = 0;
 };
 
-long double clamp_value(long double value, long double lower,
-                        long double upper) {
+struct FrontierValue {
+  double edge = 0;
+  double distance = std::numeric_limits<double>::infinity();
+  double distance_squared = std::numeric_limits<double>::infinity();
+  double lower_bound = std::numeric_limits<double>::infinity();
+};
+
+struct RowPruneEnvelope {
+  bool usable = false;
+  double k = std::numeric_limits<double>::infinity();
+  double a0 = std::numeric_limits<double>::infinity();
+  double a2 = std::numeric_limits<double>::infinity();
+  double b = std::numeric_limits<double>::infinity();
+  double vc_lo = -std::numeric_limits<double>::infinity();
+};
+
+double clamp_value(double value, double lower, double upper) {
   return std::max(lower, std::min(value, upper));
 }
 
-long double clamp_nonnegative(long double value, long double scale,
-                              std::size_t operation_count,
-                              const char* what) {
-  // For n floating-point operations, gamma_n = n*eps/(1-n*eps) bounds
-  // accumulated relative roundoff.  All cluster moments are long double;
-  // eight gamma_n covers the multiply/add/subtract expression and the
-  // propagated input moments.  max(1, scale) supplies the corresponding
-  // absolute floor near zero rather than an empirical coordinate tolerance.
-  const long double eps = std::numeric_limits<long double>::epsilon();
-  const long double n_eps =
-      static_cast<long double>(std::max<std::size_t>(operation_count, 1)) * eps;
-  if (n_eps >= 0.5L) {
+double cluster_span(const Cluster& cluster) {
+  if (cluster.members == 0 || !std::isfinite(cluster.max_abs_local) ||
+      !std::isfinite(cluster.width) || cluster.max_abs_local < 0 ||
+      cluster.width < 0) {
+    throw std::runtime_error("cluster span is not finite");
+  }
+  const double local_plus_width = cluster.max_abs_local + cluster.width;
+  if (!std::isfinite(local_plus_width)) {
+    throw std::runtime_error("cluster span overflowed");
+  }
+  // For the exact sum W of positive widths, the accumulated binary64 width
+  // is at least (1-eps)^(n-1) W.  n is bounded by INT_MAX at the op boundary,
+  // so this is greater than W/2.  Thus 2*(max |local_x| + width_fl), rounded
+  // upward by the factor two, bounds |local_x - prefix_width| for every cell.
+  // It also bounds the exact mean (a convex combination of those coordinates).
+  const double span = 2.0 * std::max(1.0, local_plus_width);
+  if (!std::isfinite(span)) {
+    throw std::runtime_error("cluster span overflowed");
+  }
+  return span;
+}
+
+double recurrence_roundoff_bound(double new_cost, double old_cost,
+                                 std::size_t members, double span) {
+  if (!std::isfinite(new_cost) || !std::isfinite(old_cost) ||
+      !std::isfinite(span) || span <= 0 || members == 0) {
+    throw std::runtime_error("roundoff bound inputs are not finite");
+  }
+  const double e = static_cast<double>(members);
+  const double span_squared = span * span;
+  const double scale = std::abs(new_cost) + std::abs(old_cost) +
+                       e * span_squared;
+  if (!std::isfinite(e) || !std::isfinite(span_squared) ||
+      !std::isfinite(scale)) {
     throw std::runtime_error("roundoff bound is not representable");
   }
-  const long double gamma_n = n_eps / (1.0L - n_eps);
-  const long double tolerance =
-      8.0L * gamma_n * std::max(1.0L, scale);
+
+  // Inductive binary64 error invariant for this particular recurrence.
+  //
+  // Let z_i=(x_i-segment.xl)-sum_{j<i} width_j, and let S=span.  The positive
+  // width argument in cluster_span() gives |z_i|, |mean| <= S.  For a cluster
+  // of n binary64 input cells define coefficients a_n,b_n,c_n by
+  //
+  //   |width_fl-width| <= a_n*u*S,
+  //   |mean_fl-mean|   <= b_n*u*S,
+  //   |M2_fl-M2|       <= c_n*u*n*S^2.
+  //
+  // The singleton coefficients are zero.  For a Chan merge of p and q cells
+  // (n=p+q), direct absolute-error propagation through shifted_mean,
+  // mean_delta, the weight ratio and the squared correction gives the safe
+  // recurrences
+  //
+  //   a_n = a_p+a_q+2,
+  //   b_n = (p*b_p+q*b_q+q*a_p)/n + 16,
+  //   c_n = (p*c_p+q*c_q)/n
+  //         + 8*p*q*(b_p+b_q+a_p+16)/(n*n) + 64.
+  //
+  // Only the current cluster is shifted by the previous width, hence the
+  // asymmetric q*a_p term.  Using p*q/n >= 1/2 and p*q/n^2 <= 1/4,
+  // induction yields a_n<=2n, b_n<=32n and c_n<=4096n.
+  // The same ledger, with the clamp's 1-Lipschitz property, three rounded
+  // operations in cluster_cost(), the final subtraction, and compensated
+  // old-cost summation, bounds an incremental trial by
+  //
+  //   4096*n*u*(|new|+|old|+n*S^2)
+  //
+  // when expressed in exact magnitudes.  Write P=4096*n*u.  If M denotes the
+  // nonnegative exact scale and M_fl its computed counterpart, the same error
+  // ledger gives
+  //
+  //   M_fl >= M-|M_fl-M| >= (1-P)*M.
+  //
+  // Since P<1/2 at the API limit n<=INT_MAX, M<=M_fl/(1-P)<=2*M_fl.
+  // Therefore replacing exact magnitude by computed scale costs at most a
+  // factor two.  The negative-increment guard and the best-trial part of the
+  // segment-pruning tolerance share exactly this invariant: C(n)=8192*n.
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double propagation = 4096.0 * e * eps;
+  if (!std::isfinite(propagation) || propagation >= 0.5) {
+    throw std::runtime_error("roundoff bound is not representable");
+  }
+  const double tolerance = 2.0 * propagation * scale;
+  if (!std::isfinite(tolerance)) {
+    throw std::runtime_error("roundoff bound is not representable");
+  }
+  return tolerance;
+}
+
+double clamp_nonnegative(double value, double new_cost, double old_cost,
+                         std::size_t members, double span, const char* what) {
+  if (!std::isfinite(value)) {
+    throw std::runtime_error(std::string(what) + " is not finite");
+  }
+  if (value >= 0) return value;
+  const double tolerance =
+      recurrence_roundoff_bound(new_cost, old_cost, members, span);
   if (value < -tolerance) {
     throw std::runtime_error(std::string(what) + " is unexpectedly negative");
   }
-  return std::max(0.0L, value);
+  return 0.0;
 }
 
-long double cluster_cost(const Cluster& cluster) {
-  const long double ex2 = cluster.e * cluster.x * cluster.x;
-  const long double two_xq = 2.0L * cluster.x * cluster.q;
-  const long double result = ex2 - two_xq + cluster.s2;
-  return clamp_nonnegative(result, std::abs(ex2) + std::abs(two_xq) +
-                           std::abs(cluster.s2), 8, "cluster cost");
+double cluster_cost(const Cluster& cluster) {
+  const double offset = cluster.x - cluster.mean;
+  const double mean_displacement = cluster.e * offset * offset;
+  const double result = cluster.m2 + mean_displacement;
+  if (!std::isfinite(result)) {
+    throw std::runtime_error("cluster cost is not finite");
+  }
+  if (result >= 0) return result;
+  return clamp_nonnegative(result, result, 0.0, cluster.members,
+                           cluster_span(cluster), "cluster cost");
 }
 
 struct CompensatedSum {
-  long double sum = 0;
-  long double correction = 0;
+  double sum = 0;
+  double correction = 0;
 
-  void add(long double value) {
-    const long double next = sum + value;
+  void add(double value) {
+    const double next = sum + value;
     if (std::abs(sum) >= std::abs(value)) {
       correction += (sum - next) + value;
     } else {
@@ -122,40 +254,52 @@ struct CompensatedSum {
     sum = next;
   }
 
-  long double value() const { return sum + correction; }
+  double value() const { return sum + correction; }
 };
 
 Cluster merge_clusters(const Cluster& previous, const Cluster& current,
                        const Segment& segment) {
   Cluster result;
   result.e = previous.e + current.e;
-  result.q = previous.q + current.q - current.e * previous.width;
-  result.s2 = previous.s2 + current.s2 - 2.0L * previous.width * current.q +
-              previous.width * previous.width * current.e;
+  const double shifted_mean = current.mean - previous.width;
+  const double mean_delta = shifted_mean - previous.mean;
+  result.mean = previous.mean + mean_delta * (current.e / result.e);
+  result.m2 = previous.m2 + current.m2 +
+              mean_delta * mean_delta * (previous.e * current.e / result.e);
   result.width = previous.width + current.width;
-  result.x = clamp_value(result.q / result.e, 0.0L,
-                         static_cast<long double>(segment.xh - segment.xl) -
-                             result.width);
+  result.max_abs_local =
+      std::max(previous.max_abs_local, current.max_abs_local);
+  result.members = previous.members + current.members;
+  if (!std::isfinite(result.e) || !std::isfinite(result.mean) ||
+      !std::isfinite(result.m2) || !std::isfinite(result.width) ||
+      !std::isfinite(result.max_abs_local)) {
+    throw std::runtime_error("cluster moment merge overflowed");
+  }
+  result.x = clamp_value(result.mean, 0.0,
+                         segment.xh - segment.xl - result.width);
   result.head = previous.head;
   result.tail = current.tail;
   return result;
 }
 
 Trial trial_insert(const Segment& segment, const Cell& cell,
-                   long double vertical_cost) {
+                   double vertical_cost) {
   Trial trial;
   if (segment.xh - segment.xl - segment.used_width + kTol < cell.width) return trial;
 
   Cluster current;
-  const long double local_x1 =
-      static_cast<long double>(cell.x1) - segment.xl;
-  current.e = 1.0L;
-  current.q = local_x1;
-  current.s2 = local_x1 * local_x1;
+  const double local_x1 = cell.x1 - segment.xl;
+  if (!std::isfinite(local_x1) || !std::isfinite(vertical_cost)) {
+    throw std::runtime_error("trial displacement is not finite");
+  }
+  current.e = 1.0;
+  current.mean = local_x1;
+  current.m2 = 0.0;
   current.width = cell.width;
+  current.max_abs_local = std::abs(local_x1);
+  current.members = 1;
   current.x = clamp_value(
-      local_x1, 0.0L,
-      static_cast<long double>(segment.xh - segment.xl - cell.width));
+      local_x1, 0.0, segment.xh - segment.xl - cell.width);
   current.head = current.tail = cell.id;
 
   CompensatedSum old_cost_sum;
@@ -163,7 +307,8 @@ Trial trial_insert(const Segment& segment, const Cell& cell,
   for (std::size_t offset = 0; offset < segment.clusters.size(); ++offset) {
     const Cluster& previous = segment.clusters[segment.clusters.size() - 1 - offset];
     if (previous.x + previous.width <= current.x + kTol) break;
-    old_cost_sum.add(cluster_cost(previous));
+    const double previous_cost = cluster_cost(previous);
+    old_cost_sum.add(previous_cost);
     current = merge_clusters(previous, current, segment);
     ++remove_count;
   }
@@ -171,20 +316,470 @@ Trial trial_insert(const Segment& segment, const Cell& cell,
   trial.feasible = true;
   trial.cluster = current;
   trial.remove_count = remove_count;
-  const long double old_cost = old_cost_sum.value();
-  const long double new_cost = cluster_cost(current);
-  const long double delta = clamp_nonnegative(
-      new_cost - old_cost, std::abs(new_cost) + std::abs(old_cost),
-      16 + 8 * remove_count,
+  const double old_cost = old_cost_sum.value();
+  // A loose first-order envelope for the nonnegative Neumaier sum supplies a
+  // directed lower endpoint.  commit_trial subtracts only this endpoint from
+  // the segment-wide upper sum, so the resulting aggregate stays an upper
+  // bound without rescanning the merged suffix at commit time.
+  const double old_sum_propagation =
+      8.0 * static_cast<double>(remove_count + 1) *
+      std::numeric_limits<double>::epsilon();
+  const double old_cost_lower_raw =
+      old_cost * std::max(
+          0.0, 1.0 - old_sum_propagation -
+                   4.0 * std::numeric_limits<double>::epsilon());
+  const double old_cost_lower =
+      std::isfinite(old_cost_lower_raw) && old_cost_lower_raw >= 0
+          ? old_cost_lower_raw
+          : 0.0;
+  const double new_cost = cluster_cost(current);
+  const double raw_delta = new_cost - old_cost;
+  if (!std::isfinite(raw_delta)) {
+    throw std::runtime_error("cluster displacement increment is not finite");
+  }
+  const double delta = raw_delta >= 0 ? raw_delta : clamp_nonnegative(
+      raw_delta, new_cost, old_cost, current.members, cluster_span(current),
       "cluster displacement increment");
+  trial.horizontal_new_cost = new_cost;
+  trial.horizontal_old_cost = old_cost;
+  trial.horizontal_old_cost_lower = old_cost_lower;
+  trial.vertical_cost = vertical_cost;
   trial.cost = delta + vertical_cost;
+  if (!std::isfinite(trial.cost)) {
+    throw std::runtime_error("trial cost overflowed");
+  }
   return trial;
+}
+
+bool segment_has_capacity(const Segment& segment, const Cell& cell) {
+  // Keep this bit-for-bit identical to trial_insert()'s first feasibility
+  // test.  The frontier fast path may therefore skip all proof and trial
+  // arithmetic without changing which candidates full enumeration can use.
+  return !(segment.xh - segment.xl - segment.used_width + kTol < cell.width);
+}
+
+FrontierValue make_frontier_value(const Segment& segment, const Cell& cell) {
+  FrontierValue frontier;
+  // Before insertion, the committed clusters minimize the old cells' squared
+  // horizontal objective for this segment and fixed cell order.  Removing the
+  // newly appended cell from any feasible trial leaves a feasible placement
+  // for those old cells, so their objective cannot be below the committed
+  // optimum.  Hence the cluster-cost increment is at least the new cell's own
+  // squared displacement.  Its legal left coordinate lies inside [xl,xh]
+  // (using xh rather than xh-width only weakens the bound), which proves
+  // distance(cell.x1,[xl,xh])^2 + vertical_cost is a safe lower bound.
+  double dx = 0;
+  if (cell.x1 < segment.xl) {
+    frontier.edge = segment.xl;
+    dx = segment.xl - cell.x1;
+  } else if (cell.x1 > segment.xh) {
+    frontier.edge = segment.xh;
+    dx = cell.x1 - segment.xh;
+  } else {
+    frontier.edge = cell.x1;
+  }
+  frontier.distance = dx;
+  return frontier;
+}
+
+void complete_frontier_value(FrontierValue& frontier,
+                             double vertical_cost) {
+  frontier.distance_squared = frontier.distance * frontier.distance;
+  frontier.lower_bound = frontier.distance_squared + vertical_cost;
+  if (!std::isfinite(frontier.distance) ||
+      !std::isfinite(frontier.distance_squared) ||
+      !std::isfinite(frontier.lower_bound)) {
+    // A pruning proof is optional.  Infinity is a sentinel that makes this
+    // particular frontier execute its ordinary trial instead of aborting.
+    frontier.lower_bound = std::numeric_limits<double>::infinity();
+  }
+}
+
+double finite_sum_or_infinity(double a, double b) {
+  const double result = a + b;
+  return std::isfinite(result) ? result
+                               : std::numeric_limits<double>::infinity();
+}
+
+double finite_nonnegative_sum(double a, double b) {
+  if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || b < 0) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const double result = a + b;
+  return std::isfinite(result) ? result
+                               : std::numeric_limits<double>::infinity();
+}
+
+double finite_nonnegative_product(double a, double b) {
+  if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || b < 0) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const double result = a * b;
+  return std::isfinite(result) ? result
+                               : std::numeric_limits<double>::infinity();
+}
+
+double widen_nonnegative_gamma(double value) {
+  if (!std::isfinite(value) || value < 0) {
+    return std::numeric_limits<double>::infinity();
+  }
+  // A 64-operation gamma allowance is deliberately much wider than any
+  // straight-line row-envelope expression below.  Consolidating the margin
+  // here avoids a nextafter call after every elementary operation.  Even
+  // after the multiply/add roundings, more than 60 ulps of outward slack
+  // remain for expressions containing fewer than ten operations.
+  const double units = 64.0;
+  const double widened =
+      value * (1.0 + units * std::numeric_limits<double>::epsilon()) +
+      units * std::numeric_limits<double>::denorm_min();
+  return std::isfinite(widened)
+      ? widened
+      : std::numeric_limits<double>::infinity();
+}
+
+double narrow_nonnegative_gamma(double value) {
+  if (!std::isfinite(value) || value <= 0) return 0.0;
+  const double units = 64.0;
+  // The final multiply/subtract may round upward by at most one ulp; at least
+  // 63 ulps of the downward gamma remain, so the returned finite value is
+  // still a directed lower endpoint without another hot-path nextafter.
+  const double narrowed =
+      value * (1.0 - units * std::numeric_limits<double>::epsilon()) -
+      units * std::numeric_limits<double>::denorm_min();
+  return std::isfinite(narrowed) && narrowed > 0
+      ? narrowed
+      : 0.0;
+}
+
+double trial_roundoff_bound(const Trial& trial) {
+  if (!trial.feasible) return std::numeric_limits<double>::infinity();
+  try {
+    const double recurrence = recurrence_roundoff_bound(
+        trial.horizontal_new_cost, trial.horizontal_old_cost,
+        trial.cluster.members, cluster_span(trial.cluster));
+    const double horizontal = trial.horizontal_new_cost -
+                              trial.horizontal_old_cost;
+    const double final_add = std::numeric_limits<double>::epsilon() *
+        (std::abs(horizontal) + std::abs(trial.vertical_cost)) +
+        std::numeric_limits<double>::denorm_min();
+    return finite_sum_or_infinity(recurrence, final_add);
+  } catch (const std::runtime_error&) {
+    // Pruning is optional.  An unrepresentable proof obligation means scan,
+    // never a legalization failure or an unsafe stop.
+    return std::numeric_limits<double>::infinity();
+  }
+}
+
+double lower_bound_roundoff_bound(const Cell& cell,
+                                  const FrontierValue& frontier,
+                                  double vertical_cost) {
+  if (frontier.distance == 0) {
+    // Comparisons of binary64 inputs are exact; the real interval distance is
+    // exactly zero as well.
+    const double add_error = std::numeric_limits<double>::epsilon() *
+        std::abs(vertical_cost) + std::numeric_limits<double>::denorm_min();
+    return std::isfinite(add_error) ? add_error
+                                    : std::numeric_limits<double>::infinity();
+  }
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double eta = std::numeric_limits<double>::denorm_min();
+  const double subtraction_error =
+      eps * (std::abs(cell.x1) + std::abs(frontier.edge)) + eta;
+  const double product_error =
+      subtraction_error *
+          (2.0 * std::abs(frontier.distance) + subtraction_error) +
+      eps * std::abs(frontier.distance_squared) + eta;
+  const double addition_error =
+      eps * (std::abs(frontier.distance_squared) +
+             std::abs(vertical_cost)) + eta;
+  const double result = finite_sum_or_infinity(product_error, addition_error);
+  if (!std::isfinite(frontier.distance) ||
+      !std::isfinite(frontier.distance_squared) ||
+      !std::isfinite(frontier.lower_bound) ||
+      !std::isfinite(subtraction_error)) {
+    return std::numeric_limits<double>::infinity();
+  }
+  return result;
+}
+
+double segment_candidate_span(const Segment& segment, const Cell& cell) {
+  const double candidate_local = std::abs(cell.x1 - segment.xl);
+  const double total_width = segment.used_width + cell.width;
+  const double local_and_width =
+      std::max(segment.max_abs_local, candidate_local) + total_width;
+  const double span = 2.0 * std::max(1.0, local_and_width);
+  return std::isfinite(candidate_local) && std::isfinite(total_width) &&
+                 std::isfinite(local_and_width) && std::isfinite(span)
+             ? span
+             : std::numeric_limits<double>::infinity();
+}
+
+double segment_prune_tolerance(const Segment& segment, const Cell& cell,
+                               double lower_error, double best_cost,
+                               double best_roundoff_bound) {
+  // Let Delta_s be the exact total displacement increment of the unexecuted
+  // candidate and C_s its computed binary64 Trial::cost.  The exact interval
+  // bound L_s is below Delta_s, while the computed bound l_s satisfies
+  // L_s >= l_s-Bbound.  Therefore the required one-sided chain is
+  //
+  //   C_s >= Delta_s-Btrial(s)
+  //       >= L_s-Btrial(s)
+  //       >= l_s-Bbound-Btrial(s).
+  //
+  // Btrial(s) cannot inspect a trial that pruning would skip.  Instead use the
+  // committed segment aggregates
+  //
+  //   n_s = cell_count+1,
+  //   S_s = 2*max(1, max(max_abs_local,|cell.x-xl|)
+  //                       + used_width_fl + cell.width),
+  //   old_s >= sum of all current nonnegative cluster costs.
+  //
+  // They cover every suffix merged by the trial.  With K_s=8192*n_s*u and
+  // A_s=2*old_s+n_s*S_s^2, new=old_subset+horizontal_delta gives
+  //
+  //   Btrial(s) <= K_s*(A_s+Delta_s),
+  //   C_s >= (1-K_s)*Delta_s-K_s*A_s.
+  //
+  // For K_s<1/2, choose the outward-rounded closed form
+  //
+  //   tol = (Bbound+Btrial(best)+K_s*A_s+K_s*best_computed)/(1-K_s).
+  //
+  // Then l_s>best_computed+tol implies C_s>best_computed.  For completeness,
+  // |best_computed-best_exact|<=Btrial(best), so
+  // best_computed>=best_exact-Btrial(best) and
+  // best_computed<=best_exact+Btrial(best); including that envelope is
+  // conservative in both directions.  Any non-finite intermediate (including
+  // K_s>=1/2) returns infinity and disables pruning for this frontier.
+  if (segment.cell_count == std::numeric_limits<std::size_t>::max()) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const std::size_t members = segment.cell_count + 1;
+  const double n = static_cast<double>(members);
+  const double k = 8192.0 * n * std::numeric_limits<double>::epsilon();
+  if (!std::isfinite(n) || !std::isfinite(k) || k >= 0.5 ||
+      !std::isfinite(best_cost) || best_cost < 0 ||
+      !std::isfinite(best_roundoff_bound) || best_roundoff_bound < 0 ||
+      !std::isfinite(segment.cluster_cost_upper) ||
+      segment.cluster_cost_upper < 0) {
+    return std::numeric_limits<double>::infinity();
+  }
+
+  const double span = segment_candidate_span(segment, cell);
+  const double span_squared = finite_nonnegative_product(span, span);
+  const double n_span_squared = finite_nonnegative_product(n, span_squared);
+  const double twice_old = finite_nonnegative_product(
+      2.0, segment.cluster_cost_upper);
+  const double a_s = finite_nonnegative_sum(twice_old, n_span_squared);
+  const double candidate_scale = finite_nonnegative_sum(a_s, best_cost);
+  const double candidate_error = finite_nonnegative_product(k, candidate_scale);
+  double numerator = finite_nonnegative_sum(lower_error, best_roundoff_bound);
+  numerator = finite_nonnegative_sum(numerator, candidate_error);
+  // All terms above are nonnegative.  A single gamma-style margin covers the
+  // eight rounded additions/products without paying for directed nextafter at
+  // each hot-path operation; the final nextafter completes outward rounding.
+  const double arithmetic_margin =
+      32.0 * std::numeric_limits<double>::epsilon() * numerator +
+      std::numeric_limits<double>::denorm_min();
+  numerator = finite_nonnegative_sum(numerator, arithmetic_margin);
+  const double denominator = std::nextafter(1.0 - k, 0.0);
+  if (!std::isfinite(numerator) || !std::isfinite(denominator) ||
+      denominator <= 0) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const double tolerance = numerator / denominator;
+  return std::isfinite(tolerance)
+      ? std::nextafter(tolerance, std::numeric_limits<double>::infinity())
+      : std::numeric_limits<double>::infinity();
+}
+
+double old_prune_tolerance(double lower_error, double best_roundoff_bound) {
+  double tolerance = finite_nonnegative_sum(lower_error, best_roundoff_bound);
+  if (!std::isfinite(tolerance)) {
+    return std::numeric_limits<double>::infinity();
+  }
+  // This is the cheap Bbound+Btrial(best) pretest.  Widen it independently,
+  // because it is intentionally evaluated before the full candidate envelope.
+  const double margin =
+      16.0 * std::numeric_limits<double>::epsilon() * tolerance +
+      std::numeric_limits<double>::denorm_min();
+  tolerance = finite_nonnegative_sum(tolerance, margin);
+  return std::isfinite(tolerance)
+      ? std::nextafter(tolerance, std::numeric_limits<double>::infinity())
+      : std::numeric_limits<double>::infinity();
+}
+
+RowPruneEnvelope make_row_prune_envelope(const Row& row, const Cell& cell,
+                                         double vertical_cost) {
+  RowPruneEnvelope envelope;
+  if (row.max_cell_count == std::numeric_limits<std::size_t>::max() ||
+      !std::isfinite(row.max_abs_local) || row.max_abs_local < 0 ||
+      !std::isfinite(row.max_used_width) || row.max_used_width < 0 ||
+      !std::isfinite(row.max_segment_length) ||
+      row.max_segment_length < 0 ||
+      !std::isfinite(row.max_cluster_cost_upper) ||
+      row.max_cluster_cost_upper < 0 ||
+      !std::isfinite(cell.width) || cell.width < 0 ||
+      !std::isfinite(vertical_cost) || vertical_cost < 0) {
+    return envelope;
+  }
+
+  const double n = static_cast<double>(row.max_cell_count + 1);
+  const double c0_raw = row.max_abs_local + row.max_segment_length +
+                        row.max_used_width + cell.width;
+  const double c0_squared = c0_raw * c0_raw;
+  // A0 is one nonnegative straight-line expression.  Its single 64-op gamma
+  // widening covers the C0 additions, square and all outer products/sums.
+  const double a0 = widen_nonnegative_gamma(
+      2.0 * row.max_cluster_cost_upper +
+      4.0 * n * (1.0 + 2.0 * c0_squared));
+  // n<=2^31 and both constants are powers of two, so A2 and K are exactly
+  // representable binary scalings of the integer n.
+  const double a2 = 8.0 * n;
+  const double k = 8192.0 * n * std::numeric_limits<double>::epsilon();
+  if (!std::isfinite(n) || !std::isfinite(a0) || !std::isfinite(a2) ||
+      !std::isfinite(k) || k >= 0.5) {
+    return envelope;
+  }
+  const double denominator = 1.0 - k;
+  const double b = widen_nonnegative_gamma(k * a2 / denominator);
+  if (!std::isfinite(denominator) || denominator <= 0 ||
+      !std::isfinite(b) || b >= 0.5) {
+    return envelope;
+  }
+
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double eta = std::numeric_limits<double>::denorm_min();
+  const double vertical_error = eps * std::abs(vertical_cost) + eta;
+  const double vc_lo_raw = vertical_cost - vertical_error;
+  const double vc_lo_margin =
+      64.0 * eps * (std::abs(vertical_cost) + vertical_error) + 64.0 * eta;
+  const double vc_lo_widened = vc_lo_raw - vc_lo_margin;
+  const double vc_lo = std::isfinite(vc_lo_widened)
+      ? vc_lo_widened
+      : -std::numeric_limits<double>::infinity();
+  if (!std::isfinite(vc_lo)) return envelope;
+
+  envelope.usable = true;
+  envelope.k = k;
+  envelope.a0 = a0;
+  envelope.a2 = a2;
+  envelope.b = b;
+  envelope.vc_lo = vc_lo;
+  return envelope;
+}
+
+double row_close_a(const RowPruneEnvelope& envelope, double best_cost) {
+  if (!envelope.usable || !std::isfinite(best_cost) || best_cost < 0) {
+    return std::numeric_limits<double>::infinity();
+  }
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double eta = std::numeric_limits<double>::denorm_min();
+  const double one_minus_u = 1.0 - eps;
+  const double one_minus_k = 1.0 - envelope.k;
+  const double scaled_best = (best_cost + eta) / one_minus_u;
+  const double numerator = scaled_best + envelope.k * envelope.a0;
+  const double quotient = numerator / one_minus_k;
+  const double a_raw = quotient - envelope.vc_lo;
+  const double subtraction_scale =
+      std::abs(scaled_best) +
+      std::abs(envelope.k * envelope.a0) +
+      std::abs(quotient) + std::abs(envelope.vc_lo);
+  const double subtraction_margin =
+      256.0 * eps * subtraction_scale + 256.0 * eta;
+  const double a_widened = a_raw + subtraction_margin;
+  return std::isfinite(one_minus_u) && one_minus_u > 0 &&
+                 std::isfinite(one_minus_k) && one_minus_k > 0 &&
+                 std::isfinite(a_widened)
+      ? a_widened
+      : std::numeric_limits<double>::infinity();
+}
+
+bool row_envelope_strictly_closes(const RowPruneEnvelope& envelope,
+                                  double a, double next_distance) {
+  // For every segment j remaining on one monotone side, let d_j be xl_j-x on
+  // the right or x-xh_j on the left.  With the commit-only row aggregates
+  //
+  //   N=1+max cell_count_j, M=max max_abs_local_j,
+  //   W=max used_width_fl_j, L=max(xh_j-xl_j), O=max old_j,
+  //   C0=M+L+W+w,
+  //
+  // every trial span obeys S_j<=2*max(1,C0+d_j) and hence
+  //
+  //   S_j^2 <= 4*(1+2*C0^2+2*d_j^2),
+  //   A_j=2*old_j+n_j*S_j^2 <= A0+A2*d_j^2,
+  //   A0=2*O+4*N*(1+2*C0^2), A2=8*N, K_j<=K=8192*N*u.
+  //
+  // The single-trial invariant gives
+  // C_j >= (1-K)*Delta_j-K*A_j.  Trial::cost is the rounded sum of the
+  // horizontal increment and vc, so the extra final addition is covered by
+  // (1-u) and denorm_min in row_close_a().  Since
+  // Delta_j>=d_j,exact^2+vc_exact and
+  // vc_lo=vc_c-u*|vc_c|-denorm_min<=vc_exact, it is sufficient that
+  //
+  //   (1-b)*d_j,exact^2 > a,
+  //   b=K*A2/(1-K),
+  //   a=(((best_c+dmin)/(1-u))+K*A0)/(1-K)-vc_lo.
+  //
+  // A once-rounded subtraction satisfies
+  // d_j,exact >= d_tilde=(d_next,c-dmin)/(1+u).  The distances strictly
+  // increase on either suffix.  We round b/a upward and apply one 64-op
+  // downward gamma to the complete left side (including d_tilde), so this one
+  // strict comparison proves every remaining candidate has C_j>best_c.  Any
+  // non-finite quantity, K>=1/2,
+  // or the required b>=1/2 leaves the side open for the per-segment rule.
+  if (!envelope.usable || !std::isfinite(a) ||
+      !std::isfinite(next_distance) || next_distance < 0) {
+    return false;
+  }
+  const double eps = std::numeric_limits<double>::epsilon();
+  const double eta = std::numeric_limits<double>::denorm_min();
+  const double d_tilde = (next_distance - eta) / (1.0 + eps);
+  const double one_minus_b = 1.0 - envelope.b;
+  const double lhs = narrow_nonnegative_gamma(
+      one_minus_b * d_tilde * d_tilde);
+  return std::isfinite(d_tilde) &&
+         std::isfinite(one_minus_b) && one_minus_b > 0 &&
+         std::isfinite(lhs) && lhs > a;
+}
+
+bool lower_bound_strictly_prunes(double lower_bound, double best_cost,
+                                 double tolerance) {
+  if (!std::isfinite(lower_bound) || !std::isfinite(best_cost) ||
+      !std::isfinite(tolerance) || tolerance < 0) {
+    return false;
+  }
+  const double threshold = best_cost + tolerance;
+  if (!std::isfinite(threshold)) return false;
+  // Make evaluation of best.cost+tol outward-rounded.  Thus the implemented
+  // comparison is at least as conservative as lower_bound > best.cost + tol.
+  const double upward_threshold = std::nextafter(
+      threshold, std::numeric_limits<double>::infinity());
+  return lower_bound > upward_threshold;
 }
 
 void commit_trial(Segment& segment, const Trial& trial, const Cell& cell,
                   std::vector<int>& next_member) {
   Cluster committed = trial.cluster;
   const std::size_t start = segment.clusters.size() - trial.remove_count;
+  double updated_cost_upper = std::numeric_limits<double>::infinity();
+  if (std::isfinite(segment.cluster_cost_upper) &&
+      std::isfinite(trial.horizontal_old_cost_lower) &&
+      std::isfinite(trial.horizontal_new_cost) &&
+      segment.cluster_cost_upper >= 0 &&
+      trial.horizontal_old_cost_lower >= 0 &&
+      trial.horizontal_new_cost >= 0) {
+    const double remaining_upper =
+        segment.cluster_cost_upper - trial.horizontal_old_cost_lower;
+    if (std::isfinite(remaining_upper) && remaining_upper >= 0) {
+      const double added = remaining_upper + trial.horizontal_new_cost;
+      const double widened =
+          added * (1.0 + 8.0 * std::numeric_limits<double>::epsilon()) +
+          std::numeric_limits<double>::denorm_min();
+      if (std::isfinite(added) && std::isfinite(widened)) {
+        updated_cost_upper = widened;
+      }
+    }
+  }
   if (trial.remove_count == 0) {
     committed.head = committed.tail = cell.id;
   } else {
@@ -198,8 +793,34 @@ void commit_trial(Segment& segment, const Trial& trial, const Cell& cell,
     segment.clusters.resize(start);
   }
   segment.clusters.push_back(committed);
+  segment.cluster_cost_upper = updated_cost_upper;
+  segment.max_abs_local = std::max(
+      segment.max_abs_local, std::abs(cell.x1 - segment.xl));
+  ++segment.cell_count;
   segment.used_width += cell.width;
 }
+
+void update_row_envelope_after_commit(Row& row, const Segment& segment) {
+  row.max_cell_count = std::max(row.max_cell_count, segment.cell_count);
+  row.max_abs_local = std::max(row.max_abs_local, segment.max_abs_local);
+  row.max_used_width = std::max(row.max_used_width, segment.used_width);
+  row.max_cluster_cost_upper =
+      std::max(row.max_cluster_cost_upper, segment.cluster_cost_upper);
+}
+
+bool segment_trial_better(const Trial& candidate, const Trial& best) {
+  return candidate.feasible &&
+         (!best.feasible || candidate.cost < best.cost ||
+          (candidate.cost == best.cost && candidate.segment < best.segment));
+}
+
+bool row_trial_better(const Trial& candidate, const Trial& best) {
+  return candidate.feasible &&
+         (!best.feasible || candidate.cost < best.cost ||
+          (candidate.cost == best.cost &&
+           candidate.row_order < best.row_order));
+}
+
 
 std::vector<Row> build_rows(double xl, double yl, double xh, double yh,
                             double site_width, double row_height,
@@ -208,15 +829,22 @@ std::vector<Row> build_rows(double xl, double yl, double xh, double yh,
                             const std::vector<double>& obs_y,
                             const std::vector<double>& obs_w,
                             const std::vector<double>& obs_h) {
-  const double row_count_float = (yh - yl) / row_height;
-  if (std::abs(row_count_float - std::round(row_count_float)) > 1.0e-7) {
-    throw std::runtime_error("die height is not an integer number of rows");
+  const double die_width = xh - xl;
+  const double die_height = yh - yl;
+  if (!std::isfinite(die_width) || !std::isfinite(die_height)) {
+    throw std::runtime_error("placement span overflowed");
   }
+  const double row_count_float = die_height / row_height;
   if (!std::isfinite(row_count_float) || row_count_float < 1 ||
       row_count_float > std::numeric_limits<int>::max()) {
     throw std::runtime_error("computed row count is outside the supported range");
   }
-  const int row_count = static_cast<int>(std::llround(row_count_float));
+  const double rounded_row_count = std::round(row_count_float);
+  if (std::abs(row_count_float - rounded_row_count) > 1.0e-7) {
+    throw std::runtime_error("die height is not an integer number of rows");
+  }
+  // rounded_row_count is finite and proved inside [1, INT_MAX] above.
+  const int row_count = static_cast<int>(rounded_row_count);
   if (row_boxes.empty() || row_boxes.size() % 4 != 0) {
     throw std::runtime_error("row_boxes must contain [xl,yl,xh,yh] boxes");
   }
@@ -231,23 +859,50 @@ std::vector<Row> build_rows(double xl, double yl, double xh, double yh,
         !(rxh > rxl) || !(ryh > ryl)) {
       throw std::runtime_error("invalid real subrow box");
     }
-    const double row_float = (ryl - yl) / row_height;
-    if (std::abs(row_float - std::round(row_float)) > 1.0e-7 ||
-        std::abs((ryh - ryl) - row_height) > 1.0e-7) {
-      throw std::runtime_error("real subrow is not aligned to one placement row");
-    }
-    const long long row_ll = std::llround(row_float);
-    if (row_ll < 0 || row_ll >= row_count ||
-        rxl < xl - kTol || rxh > xh + kTol) {
+    const bool outside_x =
+        (rxl < xl && xl - rxl > kTol) ||
+        (rxh > xh && rxh - xh > kTol);
+    const bool outside_y =
+        (ryl < yl && yl - ryl > kTol) ||
+        (ryh > yh && ryh - yh > kTol);
+    if (outside_x || outside_y) {
       throw std::runtime_error("real subrow lies outside the placement die");
     }
-    const double left_ratio = (rxl - xl) / site_width;
-    const double right_ratio = (rxh - xl) / site_width;
+    // Intersect and clamp in floating point before deriving any row/site index.
+    const double clipped_rxl = clamp_value(rxl, xl, xh);
+    const double clipped_ryl = clamp_value(ryl, yl, yh);
+    const double clipped_rxh = clamp_value(rxh, xl, xh);
+    const double clipped_ryh = clamp_value(ryh, yl, yh);
+    if (!(clipped_rxh > clipped_rxl) || !(clipped_ryh > clipped_ryl)) {
+      throw std::runtime_error("real subrow has no area after die intersection");
+    }
+    const double raw_row_float = (clipped_ryl - yl) / row_height;
+    const double box_height = clipped_ryh - clipped_ryl;
+    if (!std::isfinite(raw_row_float) || !std::isfinite(box_height) ||
+        raw_row_float < -1.0e-7 ||
+        raw_row_float > static_cast<double>(row_count - 1) + 1.0e-7) {
+      throw std::runtime_error("real subrow row index is outside the supported range");
+    }
+    const double row_float = clamp_value(
+        raw_row_float, 0.0, static_cast<double>(row_count - 1));
+    const double rounded_row = std::round(row_float);
+    if (std::abs(row_float - rounded_row) > 1.0e-7 ||
+        std::abs(box_height - row_height) > 1.0e-7) {
+      throw std::runtime_error("real subrow is not aligned to one placement row");
+    }
+    // rounded_row is finite and proved inside [0, row_count-1].
+    const int row_id = static_cast<int>(rounded_row);
+    const double left_ratio = (clipped_rxl - xl) / site_width;
+    const double right_ratio = (clipped_rxh - xl) / site_width;
+    if (!std::isfinite(left_ratio) || !std::isfinite(right_ratio)) {
+      throw std::runtime_error("real subrow site ratio is not finite");
+    }
     if (std::abs(left_ratio - std::round(left_ratio)) > 1.0e-7 ||
         std::abs(right_ratio - std::round(right_ratio)) > 1.0e-7) {
       throw std::runtime_error("real subrow edge is not site aligned");
     }
-    rows[static_cast<std::size_t>(row_ll)].subrows.push_back({rxl, rxh});
+    rows[static_cast<std::size_t>(row_id)].subrows.push_back(
+        {clipped_rxl, clipped_rxh});
   }
   for (Row& row : rows) {
     std::sort(row.subrows.begin(), row.subrows.end());
@@ -267,14 +922,47 @@ std::vector<Row> build_rows(double xl, double yl, double xh, double yh,
     if (!(obs_w[i] > 0 && obs_h[i] > 0)) continue;
     const double oy0 = obs_y[i];
     const double oy1 = obs_y[i] + obs_h[i];
+    const double ox0 = obs_x[i];
+    const double ox1 = obs_x[i] + obs_w[i];
+    if (!std::isfinite(oy1) || !std::isfinite(ox1)) {
+      throw std::runtime_error("obstacle endpoint overflowed");
+    }
     if (oy1 <= yl || oy0 >= yh) continue;
-    int first = static_cast<int>(std::floor((oy0 - yl) / row_height));
-    int last = static_cast<int>(std::ceil((oy1 - yl) / row_height) - 1);
-    first = std::max(0, first);
-    last = std::min(row_count - 1, last);
+    const double clipped_oy0 = clamp_value(oy0, yl, yh);
+    const double clipped_oy1 = clamp_value(oy1, yl, yh);
+    const double first_ratio = (clipped_oy0 - yl) / row_height;
+    const double last_ratio = (clipped_oy1 - yl) / row_height;
+    if (!std::isfinite(first_ratio) || !std::isfinite(last_ratio)) {
+      throw std::runtime_error("obstacle row ratio is not finite");
+    }
+    const double first_float = clamp_value(
+        std::floor(first_ratio), 0.0, static_cast<double>(row_count - 1));
+    const double last_float = clamp_value(
+        std::ceil(last_ratio) - 1.0, 0.0,
+        static_cast<double>(row_count - 1));
+    if (!std::isfinite(first_float) || !std::isfinite(last_float) ||
+        first_float < 0 || last_float < 0 ||
+        first_float > std::numeric_limits<int>::max() ||
+        last_float > std::numeric_limits<int>::max()) {
+      throw std::runtime_error("obstacle row index is outside int range");
+    }
+    // Both endpoints were intersected with the die and proved int-safe.
+    const int first = static_cast<int>(first_float);
+    const int last = static_cast<int>(last_float);
 
-    double left = xl + std::floor((obs_x[i] - xl) / site_width) * site_width;
-    double right = xl + std::ceil((obs_x[i] + obs_w[i] - xl) / site_width) * site_width;
+    if (ox1 <= xl || ox0 >= xh) continue;
+    const double clipped_ox0 = clamp_value(ox0, xl, xh);
+    const double clipped_ox1 = clamp_value(ox1, xl, xh);
+    const double left_ratio = (clipped_ox0 - xl) / site_width;
+    const double right_ratio = (clipped_ox1 - xl) / site_width;
+    if (!std::isfinite(left_ratio) || !std::isfinite(right_ratio)) {
+      throw std::runtime_error("obstacle site ratio is not finite");
+    }
+    double left = xl + std::floor(left_ratio) * site_width;
+    double right = xl + std::ceil(right_ratio) * site_width;
+    if (!std::isfinite(left) || !std::isfinite(right)) {
+      throw std::runtime_error("snapped obstacle endpoint is not finite");
+    }
     left = std::max(xl, left);
     right = std::min(xh, right);
     if (right <= left) continue;
@@ -311,13 +999,25 @@ std::vector<Row> build_rows(double xl, double yl, double xh, double yh,
         rows[row].segments.push_back({cursor, subrow.second, 0, {}});
       }
     }
+    std::stable_sort(rows[row].segments.begin(), rows[row].segments.end(),
+                     [](const Segment& a, const Segment& b) {
+                       if (a.xl != b.xl) return a.xl < b.xl;
+                       return a.xh < b.xh;
+                     });
+    for (const Segment& segment : rows[row].segments) {
+      const double length = segment.xh - segment.xl;
+      rows[row].max_segment_length = std::max(
+          rows[row].max_segment_length,
+          std::nextafter(length, std::numeric_limits<double>::infinity()));
+    }
   }
   return rows;
 }
 
 void verify_site_integral(double value, double unit, const std::string& what) {
   const double ratio = value / unit;
-  if (std::abs(ratio - std::round(ratio)) > 1.0e-7) {
+  if (!std::isfinite(ratio) ||
+      std::abs(ratio - std::round(ratio)) > 1.0e-7) {
     throw std::runtime_error(what + " is not an integer multiple of site width");
   }
 }
@@ -340,6 +1040,10 @@ AbacusRSStats abacusRSLegalizationCPU(
   if (num_movable_nodes < 0 || num_nodes < num_movable_nodes) {
     throw std::runtime_error("invalid movable or physical node count");
   }
+  const char* verify_search_env =
+      std::getenv("DREAMPLACE_ABACUS_RS_VERIFY_SEGMENT_SEARCH");
+  const bool verify_segment_search =
+      verify_search_env != nullptr && std::string(verify_search_env) != "0";
 
   std::vector<Cell> cells;
   std::vector<double> obs_x;
@@ -400,70 +1104,263 @@ AbacusRSStats abacusRSLegalizationCPU(
   auto rows = build_rows(xl, yl, xh, yh, site_width, row_height, row_boxes,
                          obs_x, obs_y, obs_w, obs_h);
   for (const Row& row : rows) {
+    if (row.segments.size() >
+        static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+      throw std::runtime_error("too many row segments for int segment ids");
+    }
+    double previous_xh = -std::numeric_limits<double>::infinity();
     for (const Segment& segment : row.segments) {
+      if (segment.xl < previous_xh - kTol) {
+        throw std::runtime_error("row segments are not x-ordered and disjoint");
+      }
       verify_site_integral(segment.xl - xl, site_width, "segment left edge");
       verify_site_integral(segment.xh - xl, site_width, "segment right edge");
+      previous_xh = segment.xh;
     }
   }
 
   std::vector<int> next_member(static_cast<std::size_t>(num_movable_nodes), -1);
+  AbacusRSStats stats;
   std::uint64_t total_rows_tried = 0;
   std::uint64_t max_rows_tried = 0;
   std::uint64_t rows_expanded_beyond_kmax = 0;
   for (const Cell& cell : cells) {
-    const long double row_float =
-        (static_cast<long double>(cell.y1) - yl) / row_height;
-    int r0 = 0;
-    if (row_float >= static_cast<long double>(rows.size() - 1)) {
-      r0 = static_cast<int>(rows.size()) - 1;
-    } else if (row_float > 0) {
-      r0 = static_cast<int>(std::llround(row_float));
+    // Clamp the finite GP coordinate in floating point before deriving an
+    // integer row.  The clamped difference is bounded by the finite die span.
+    const double clamped_cell_y = clamp_value(cell.y1, yl, yh);
+    const double row_float = (clamped_cell_y - yl) / row_height;
+    if (!std::isfinite(row_float) || row_float < 0 ||
+        row_float > static_cast<double>(rows.size())) {
+      throw std::runtime_error("cell row ratio is outside the supported range");
     }
+    // Split the monotone row coordinates around floor((y-yl)/row_height).
+    // Merging the downward and upward cursors by the exact binary64 key
+    // (abs(dy),row_id) generates the true global order without materializing or
+    // sorting all rows.  In particular a half-row tie visits the smaller id.
+    const double floored_row = std::floor(row_float);
+    if (!std::isfinite(floored_row) || floored_row < 0 ||
+        floored_row > static_cast<double>(rows.size())) {
+      throw std::runtime_error("lower cell row is outside the supported range");
+    }
+    std::int64_t down = static_cast<std::int64_t>(std::min(
+        floored_row, static_cast<double>(rows.size() - 1)));
+    std::int64_t up = down + 1;
 
     Trial best;
     std::uint64_t tried = 0;
+    int next_row_order = 0;
     bool stop = false;
-    for (int distance = 0; distance < static_cast<int>(rows.size()) && !stop;
-         ++distance) {
-      int candidates[2] = {r0 - distance, r0 + distance};
-      const int candidate_count = distance == 0 ? 1 : 2;
-      if (candidate_count == 2) {
-        const long double dy0 = std::abs(
-            static_cast<long double>(yl) + candidates[0] * row_height - cell.y1);
-        const long double dy1 = std::abs(
-            static_cast<long double>(yl) + candidates[1] * row_height - cell.y1);
-        if (dy1 < dy0 || (dy1 == dy0 && candidates[1] < candidates[0])) {
-          std::swap(candidates[0], candidates[1]);
+    while (!stop &&
+           (down >= 0 || up < static_cast<std::int64_t>(rows.size()))) {
+        std::int64_t row_id_64 = -1;
+        if (down < 0) {
+          row_id_64 = up++;
+        } else if (up >= static_cast<std::int64_t>(rows.size())) {
+          row_id_64 = down--;
+        } else {
+          const double down_dy =
+              yl + down * row_height - cell.y1;
+          const double up_dy =
+              yl + up * row_height - cell.y1;
+          if (!std::isfinite(down_dy) || !std::isfinite(up_dy)) {
+            throw std::runtime_error("row displacement is not finite");
+          }
+          const double down_abs_dy = std::abs(down_dy);
+          const double up_abs_dy = std::abs(up_dy);
+          if (down_abs_dy < up_abs_dy ||
+              (down_abs_dy == up_abs_dy && down < up)) {
+            row_id_64 = down--;
+          } else {
+            row_id_64 = up++;
+          }
         }
-      }
-      for (int ci = 0; ci < candidate_count; ++ci) {
-        const int row_id = candidates[ci];
-        if (row_id < 0 || row_id >= static_cast<int>(rows.size())) continue;
-        const long double dy =
-            static_cast<long double>(yl) + row_id * row_height - cell.y1;
-        const long double vertical_cost = dy * dy;
-        if (best.feasible && vertical_cost >= best.cost - kCompareTol) {
+        // row_id_64 was proved inside the int-sized row vector.
+        const int row_id = static_cast<int>(row_id_64);
+        const double dy = yl + row_id * row_height - cell.y1;
+        const double vertical_cost = dy * dy;
+        if (!std::isfinite(dy) || !std::isfinite(vertical_cost)) {
+          throw std::runtime_error("vertical displacement cost overflowed");
+        }
+        // Rows are visited in the strict row_order=(|dy|, row_id) order.
+        // Across rows we minimize (cost,row_order) exactly, so an equal
+        // vertical lower bound cannot beat an already visited equal-cost row.
+        const int row_order = next_row_order++;
+        if (best.feasible && vertical_cost >= best.cost) {
           stop = true;
           break;
         }
         ++tried;
         Trial row_best;
-        for (std::size_t segment_id = 0;
-             segment_id < rows[row_id].segments.size(); ++segment_id) {
-          Trial candidate = trial_insert(rows[row_id].segments[segment_id],
-                                         cell, vertical_cost);
+        Row& candidate_row = rows[static_cast<std::size_t>(row_id)];
+        auto& segments = candidate_row.segments;
+        // K/A0/A2/b/C0 depend only on the committed row state and this cell.
+        // Construct them lazily at the first capacity-feasible segment, then
+        // at most once per (cell,row).  Only a and Btrial(best) are refreshed
+        // when the row best changes.
+        RowPruneEnvelope row_envelope;
+        bool row_envelope_ready = false;
+        const auto right_it = std::lower_bound(
+            segments.begin(), segments.end(), cell.x1,
+            [](const Segment& segment, double x) { return segment.xh < x; });
+        int left = static_cast<int>(right_it - segments.begin()) - 1;
+        int right = static_cast<int>(right_it - segments.begin());
+        bool left_open = left >= 0;
+        bool right_open = right < static_cast<int>(segments.size());
+        double row_best_roundoff = std::numeric_limits<double>::infinity();
+        double row_close_bound = std::numeric_limits<double>::infinity();
+        FrontierValue left_frontier;
+        FrontierValue right_frontier;
+        // Capacity-infeasible segments cannot participate in either strict
+        // ordering.  Filter each monotone cursor in a tight side-local loop,
+        // before doing even the frontier subtraction.  The two-sided merge
+        // below therefore only handles candidates full enumeration can use.
+        const auto refresh_left_frontier = [&]() {
+          while (left >= 0 && !segment_has_capacity(
+                                  segments[static_cast<std::size_t>(left)],
+                                  cell)) {
+            --left;
+            ++stats.infeasible_fast_skips;
+          }
+          left_open = left >= 0;
+          if (left_open) {
+            left_frontier = make_frontier_value(
+                segments[static_cast<std::size_t>(left)], cell);
+          }
+        };
+        const auto refresh_right_frontier = [&]() {
+          while (right < static_cast<int>(segments.size()) &&
+                 !segment_has_capacity(
+                     segments[static_cast<std::size_t>(right)], cell)) {
+            ++right;
+            ++stats.infeasible_fast_skips;
+          }
+          right_open = right < static_cast<int>(segments.size());
+          if (right_open) {
+            right_frontier = make_frontier_value(
+                segments[static_cast<std::size_t>(right)], cell);
+          }
+        };
+        refresh_left_frontier();
+        refresh_right_frontier();
+        while (left_open || right_open) {
+          bool take_left = false;
+          if (!right_open) {
+            take_left = true;
+          } else if (left_open) {
+            // Cache the frontier subtraction used for selection.  Its square
+            // and lower bound are completed only after the capacity fast path.
+            take_left = left_frontier.distance < right_frontier.distance ||
+                        (left_frontier.distance == right_frontier.distance &&
+                         left < right);
+          }
+          const int segment_id = take_left ? left : right;
+          const Segment& segment =
+              segments[static_cast<std::size_t>(segment_id)];
+          FrontierValue& frontier =
+              take_left ? left_frontier : right_frontier;
+
+          const auto advance_selected_frontier = [&]() {
+            if (take_left) {
+              --left;
+              refresh_left_frontier();
+            } else {
+              ++right;
+              refresh_right_frontier();
+            }
+          };
+
+          // Only the row-wide a+b*d^2 envelope may close a monotone side.  A
+          // per-segment tolerance below can skip this candidate but has no
+          // statement about segments farther along the same suffix.
+          if (row_best.feasible && !row_envelope_ready) {
+            row_envelope = make_row_prune_envelope(
+                candidate_row, cell, vertical_cost);
+            row_envelope_ready = true;
+            row_close_bound = row_close_a(row_envelope, row_best.cost);
+          }
+          if (row_best.feasible && row_envelope_strictly_closes(
+                  row_envelope, row_close_bound, frontier.distance)) {
+            ++stats.side_closures;
+            if (take_left) {
+              left_open = false;
+            } else {
+              right_open = false;
+            }
+            continue;
+          }
+          complete_frontier_value(frontier, vertical_cost);
+
+          // Count a feasible candidate that really reaches trial_insert while
+          // either the row suffix proof or the per-candidate proof is disabled
+          // by an unrepresentable/unsafe envelope.  This is an observable seam
+          // for the required scan-not-stop degradation contract.
+          bool degraded_trial = row_best.feasible && row_envelope_ready &&
+                                !row_envelope.usable;
+          if (row_best.feasible) {
+            ++stats.segment_prune_checks;
+            const double lower_error = lower_bound_roundoff_bound(
+                cell, frontier, vertical_cost);
+            const double tol_old = old_prune_tolerance(
+                lower_error, row_best_roundoff);
+            const bool old_would_prune = lower_bound_strictly_prunes(
+                frontier.lower_bound, row_best.cost, tol_old);
+            if (old_would_prune) {
+              ++stats.old_prunes;
+              const double tolerance = segment_prune_tolerance(
+                  segment, cell, lower_error, row_best.cost,
+                  row_best_roundoff);
+              if (lower_bound_strictly_prunes(
+                      frontier.lower_bound, row_best.cost, tolerance)) {
+                ++stats.new_prunes;
+                advance_selected_frontier();
+                continue;
+              }
+              degraded_trial =
+                  degraded_trial || !std::isfinite(tolerance);
+            } else {
+              // tol_full >= tol_old.  If the cheap old threshold cannot
+              // prune, the candidate envelope cannot prune either.
+              degraded_trial = degraded_trial ||
+                               !std::isfinite(frontier.lower_bound) ||
+                               !std::isfinite(lower_error) ||
+                               !std::isfinite(tol_old);
+            }
+          }
+          advance_selected_frontier();
+          if (degraded_trial) ++stats.degraded_trials;
+          Trial candidate = trial_insert(segment, cell, vertical_cost);
           candidate.row = row_id;
-          candidate.segment = static_cast<int>(segment_id);
-          if (candidate.feasible &&
-              (!row_best.feasible ||
-               candidate.cost < row_best.cost - kCompareTol ||
-               (std::abs(candidate.cost - row_best.cost) <= kCompareTol &&
-                candidate.segment < row_best.segment))) {
+          candidate.segment = segment_id;
+          if (segment_trial_better(candidate, row_best)) {
             row_best = candidate;
+            row_best_roundoff = trial_roundoff_bound(row_best);
+            if (row_envelope_ready) {
+              row_close_bound = row_close_a(row_envelope, row_best.cost);
+            }
           }
         }
-        if (row_best.feasible &&
-            (!best.feasible || row_best.cost < best.cost - kCompareTol)) {
+        if (verify_segment_search) {
+          Trial full_scan_best;
+          for (std::size_t segment_id = 0;
+               segment_id < segments.size(); ++segment_id) {
+            Trial candidate = trial_insert(segments[segment_id], cell,
+                                           vertical_cost);
+            candidate.row = row_id;
+            candidate.segment = static_cast<int>(segment_id);
+            if (segment_trial_better(candidate, full_scan_best)) {
+              full_scan_best = candidate;
+            }
+          }
+          if (row_best.feasible != full_scan_best.feasible ||
+              (row_best.feasible &&
+               (row_best.segment != full_scan_best.segment ||
+                row_best.cost != full_scan_best.cost))) {
+            throw std::runtime_error(
+                "optimized segment search differs from full enumeration");
+          }
+        }
+        row_best.row_order = row_order;
+        if (row_trial_better(row_best, best)) {
           best = row_best;
         }
         // kMaxRows caps the search only after a feasible row has been found.
@@ -471,9 +1368,7 @@ AbacusRSStats abacusRSLegalizationCPU(
         // until the first feasible row and account for every extra row.
         if (tried >= static_cast<std::uint64_t>(kMaxRows) && best.feasible) {
           stop = true;
-          break;
         }
-      }
     }
     if (!best.feasible) {
       throw std::runtime_error("no row segment can accommodate cell id " +
@@ -483,7 +1378,11 @@ AbacusRSStats abacusRSLegalizationCPU(
       rows_expanded_beyond_kmax +=
           tried - static_cast<std::uint64_t>(kMaxRows);
     }
-    commit_trial(rows[best.row].segments[best.segment], best, cell, next_member);
+    Row& committed_row = rows[static_cast<std::size_t>(best.row)];
+    Segment& committed_segment =
+        committed_row.segments[static_cast<std::size_t>(best.segment)];
+    commit_trial(committed_segment, best, cell, next_member);
+    update_row_envelope_after_commit(committed_row, committed_segment);
     total_rows_tried += tried;
     max_rows_tried = std::max(max_rows_tried, tried);
   }
@@ -494,15 +1393,15 @@ AbacusRSStats abacusRSLegalizationCPU(
   for (std::size_t row_id = 0; row_id < rows.size(); ++row_id) {
     const double row_y = yl + row_id * row_height;
     for (Segment& segment : rows[row_id].segments) {
-      long double previous_end = segment.xl;
+      double previous_end = segment.xl;
       for (Cluster& cluster : segment.clusters) {
-        long double snapped = segment.xl +
-            std::floor(cluster.x / site_width + kCompareTol) * site_width;
+        double snapped = segment.xl +
+            std::floor(cluster.x / site_width + kSnapTol) * site_width;
         snapped = std::max(snapped, previous_end);
-        if (snapped + cluster.width > segment.xh + 1.0e-7L) {
+        if (snapped + cluster.width > segment.xh + 1.0e-7) {
           throw std::runtime_error("site snapping pushed a cluster beyond its segment");
         }
-        long double cursor = snapped;
+        double cursor = snapped;
         int member = cluster.head;
         while (member >= 0) {
           if (member >= num_movable_nodes || output_assigned[member]) {
@@ -511,13 +1410,13 @@ AbacusRSStats abacusRSLegalizationCPU(
           x[member] = static_cast<T>(cursor);
           y[member] = static_cast<T>(row_y);
           output_assigned[member] = 1;
-          cursor += static_cast<long double>(node_size_x[member]);
+          cursor += static_cast<double>(node_size_x[member]);
           ++assigned;
           if (member == cluster.tail) break;
           member = next_member.at(static_cast<std::size_t>(member));
         }
         if (member != cluster.tail ||
-            std::abs(cursor - (snapped + cluster.width)) > 1.0e-6L) {
+            std::abs(cursor - (snapped + cluster.width)) > 1.0e-6) {
           throw std::runtime_error("incomplete cluster membership chain");
         }
         previous_end = cursor;
@@ -536,15 +1435,23 @@ AbacusRSStats abacusRSLegalizationCPU(
     const double out_y = static_cast<double>(y[cell.id]);
     const double row_float = (out_y - yl) / row_height;
     if (!std::isfinite(out_x) || !std::isfinite(out_y) ||
+        !std::isfinite(row_float) || row_float < 0 ||
+        row_float > static_cast<double>(rows.size() - 1) ||
         std::abs(row_float - std::round(row_float)) > 1.0e-7) {
       throw std::runtime_error("handled cell output is non-finite or row-unaligned");
     }
-    const long long row_id = std::llround(row_float);
+    const double rounded_row = std::round(row_float);
+    // rounded_row is finite and proved inside the row-vector/index range.
+    const int row_id = static_cast<int>(rounded_row);
+    const double out_right = out_x + cell.width;
+    if (!std::isfinite(out_right)) {
+      throw std::runtime_error("handled cell right endpoint overflowed");
+    }
     bool inside_real_subrow = false;
-    if (row_id >= 0 && row_id < static_cast<long long>(rows.size())) {
+    if (row_id >= 0 && row_id < static_cast<int>(rows.size())) {
       for (const auto& subrow : rows[static_cast<std::size_t>(row_id)].subrows) {
         if (out_x >= subrow.first - 1.0e-7 &&
-            out_x + cell.width <= subrow.second + 1.0e-7) {
+            out_right <= subrow.second + 1.0e-7) {
           inside_real_subrow = true;
           break;
         }
@@ -557,7 +1464,6 @@ AbacusRSStats abacusRSLegalizationCPU(
     }
   }
 
-  AbacusRSStats stats;
   stats.handled_cells = cells.size();
   double displacement_sum = 0;
   for (const Cell& cell : cells) {
@@ -565,6 +1471,9 @@ AbacusRSStats abacusRSLegalizationCPU(
         std::max(std::abs(static_cast<double>(x[cell.id]) - cell.x1),
                  std::abs(static_cast<double>(y[cell.id]) - cell.y1)) /
         row_height;
+    if (!std::isfinite(displacement)) {
+      throw std::runtime_error("normalized displacement is not finite");
+    }
     displacement_sum += displacement;
     stats.max_disp_h = std::max(stats.max_disp_h, displacement);
     if (displacement > kTol) ++stats.moved_cells;
@@ -719,9 +1628,134 @@ std::vector<at::Tensor> abacus_rs_legalization_forward(
        stats.mean_disp_h, stats.rows_tried_mean,
        static_cast<double>(stats.rows_tried_max),
        static_cast<double>(stats.handled_cells),
-       static_cast<double>(stats.rows_expanded_beyond_kmax)},
+       static_cast<double>(stats.rows_expanded_beyond_kmax),
+       static_cast<double>(stats.segment_prune_checks),
+       static_cast<double>(stats.old_prunes),
+       static_cast<double>(stats.new_prunes),
+       static_cast<double>(stats.side_closures),
+       static_cast<double>(stats.degraded_trials),
+       static_cast<double>(stats.infeasible_fast_skips)},
       torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU));
   return {pos_copy, stats_tensor};
+}
+
+// Narrow test seams for the numerical guard and the exact trial-increment
+// recurrence.  They reuse production helpers; no legalization path branches
+// on test state.
+double abacus_rs_test_roundoff_guard(double value, double new_cost,
+                                     double old_cost, std::size_t members,
+                                     double span) {
+  return clamp_nonnegative(value, new_cost, old_cost, members, span,
+                           "test cluster displacement increment");
+}
+
+double abacus_rs_test_roundoff_bound(double new_cost, double old_cost,
+                                     std::size_t members, double span) {
+  return recurrence_roundoff_bound(new_cost, old_cost, members, span);
+}
+
+bool abacus_rs_test_strict_prune(double lower_bound, double best_cost,
+                                 double tolerance) {
+  return lower_bound_strictly_prunes(lower_bound, best_cost, tolerance);
+}
+
+at::Tensor abacus_rs_test_single_segment_trial_costs(
+    at::Tensor desired_x, at::Tensor widths, double segment_xl,
+    double segment_xh) {
+  if (!desired_x.device().is_cpu() || !widths.device().is_cpu() ||
+      desired_x.dim() != 1 || widths.dim() != 1 ||
+      !desired_x.is_contiguous() || !widths.is_contiguous() ||
+      desired_x.scalar_type() != at::kDouble ||
+      widths.scalar_type() != at::kDouble ||
+      desired_x.numel() != widths.numel() || desired_x.numel() < 1 ||
+      desired_x.numel() > std::numeric_limits<int>::max() ||
+      !std::isfinite(segment_xl) || !std::isfinite(segment_xh) ||
+      !(segment_xh > segment_xl)) {
+    throw std::runtime_error("invalid test trial-cost inputs");
+  }
+  const auto count = static_cast<int>(desired_x.numel());
+  const auto* x_data = desired_x.data_ptr<double>();
+  const auto* width_data = widths.data_ptr<double>();
+  std::vector<Cell> cells;
+  cells.reserve(static_cast<std::size_t>(count));
+  for (int id = 0; id < count; ++id) {
+    if (!std::isfinite(x_data[id]) || !std::isfinite(width_data[id]) ||
+        !(width_data[id] > 0)) {
+      throw std::runtime_error("invalid test cell");
+    }
+    cells.push_back({id, x_data[id], 0.0, width_data[id]});
+  }
+  std::sort(cells.begin(), cells.end(), [](const Cell& a, const Cell& b) {
+    if (a.x1 != b.x1) return a.x1 < b.x1;
+    return a.id < b.id;
+  });
+  Segment segment{segment_xl, segment_xh, 0.0, {}};
+  std::vector<int> next_member(static_cast<std::size_t>(count), -1);
+  std::vector<double> costs;
+  costs.reserve(cells.size());
+  for (const Cell& cell : cells) {
+    Trial trial = trial_insert(segment, cell, 0.0);
+    if (!trial.feasible) {
+      throw std::runtime_error("test segment cannot accommodate cell");
+    }
+    costs.push_back(trial.cost);
+    commit_trial(segment, trial, cell, next_member);
+  }
+  return torch::tensor(costs, torch::TensorOptions().dtype(torch::kFloat64));
+}
+
+at::Tensor abacus_rs_test_single_segment_aggregate_trace(
+    at::Tensor desired_x, at::Tensor widths, double segment_xl,
+    double segment_xh) {
+  if (!desired_x.device().is_cpu() || !widths.device().is_cpu() ||
+      desired_x.dim() != 1 || widths.dim() != 1 ||
+      !desired_x.is_contiguous() || !widths.is_contiguous() ||
+      desired_x.scalar_type() != at::kDouble ||
+      widths.scalar_type() != at::kDouble ||
+      desired_x.numel() != widths.numel() || desired_x.numel() < 1 ||
+      desired_x.numel() > std::numeric_limits<int>::max() ||
+      !std::isfinite(segment_xl) || !std::isfinite(segment_xh) ||
+      !(segment_xh > segment_xl)) {
+    throw std::runtime_error("invalid test aggregate-trace inputs");
+  }
+  const auto count = static_cast<int>(desired_x.numel());
+  const auto* x_data = desired_x.data_ptr<double>();
+  const auto* width_data = widths.data_ptr<double>();
+  std::vector<Cell> cells;
+  cells.reserve(static_cast<std::size_t>(count));
+  for (int id = 0; id < count; ++id) {
+    if (!std::isfinite(x_data[id]) || !std::isfinite(width_data[id]) ||
+        !(width_data[id] > 0)) {
+      throw std::runtime_error("invalid test aggregate-trace cell");
+    }
+    cells.push_back({id, x_data[id], 0.0, width_data[id]});
+  }
+  std::sort(cells.begin(), cells.end(), [](const Cell& a, const Cell& b) {
+    if (a.x1 != b.x1) return a.x1 < b.x1;
+    return a.id < b.id;
+  });
+  Segment segment{segment_xl, segment_xh, 0.0, {}};
+  std::vector<int> next_member(static_cast<std::size_t>(count), -1);
+  std::vector<double> trace;
+  trace.reserve(static_cast<std::size_t>(count) * 4);
+  for (const Cell& cell : cells) {
+    Trial trial = trial_insert(segment, cell, 0.0);
+    if (!trial.feasible) {
+      throw std::runtime_error("test aggregate segment cannot accommodate cell");
+    }
+    const double remove_count = static_cast<double>(trial.remove_count);
+    commit_trial(segment, trial, cell, next_member);
+    CompensatedSum recomputed;
+    for (const Cluster& cluster : segment.clusters) {
+      recomputed.add(cluster_cost(cluster));
+    }
+    trace.push_back(remove_count);
+    trace.push_back(static_cast<double>(segment.clusters.size()));
+    trace.push_back(segment.cluster_cost_upper);
+    trace.push_back(recomputed.value());
+  }
+  return torch::tensor(trace, torch::TensorOptions().dtype(torch::kFloat64))
+      .reshape({count, 4});
 }
 
 DREAMPLACE_END_NAMESPACE
@@ -729,4 +1763,19 @@ DREAMPLACE_END_NAMESPACE
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("forward", &DREAMPLACE_NAMESPACE::abacus_rs_legalization_forward,
         "Cross-row Abacus legalization forward (CPU)");
+  m.def("_test_roundoff_guard",
+        &DREAMPLACE_NAMESPACE::abacus_rs_test_roundoff_guard,
+        "Test-only roundoff guard seam");
+  m.def("_test_roundoff_bound",
+        &DREAMPLACE_NAMESPACE::abacus_rs_test_roundoff_bound,
+        "Test-only recurrence roundoff-bound seam");
+  m.def("_test_strict_prune",
+        &DREAMPLACE_NAMESPACE::abacus_rs_test_strict_prune,
+        "Test-only outward-rounded strict-pruning seam");
+  m.def("_test_single_segment_trial_costs",
+        &DREAMPLACE_NAMESPACE::abacus_rs_test_single_segment_trial_costs,
+        "Test-only single-segment trial-cost seam");
+  m.def("_test_single_segment_aggregate_trace",
+        &DREAMPLACE_NAMESPACE::abacus_rs_test_single_segment_aggregate_trace,
+        "Test-only single-segment aggregate trace seam");
 }
