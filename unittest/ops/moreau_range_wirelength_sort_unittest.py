@@ -86,6 +86,33 @@ def run_module(device, side_k):
     return wl, residual, pin.grad
 
 
+def make_cuda_boundary_inputs(dtype):
+    degrees = torch.tensor(
+        [8, 9, 100, 101, 128, 129], dtype=torch.int32, device="cuda")
+    starts = torch.cat([
+        torch.zeros(1, dtype=torch.int32, device="cuda"),
+        degrees.cumsum(0).int(),
+    ])
+    num_pins = int(starts[-1])
+    generator = torch.Generator(device="cpu").manual_seed(2026090602)
+    flat = torch.randperm(
+        num_pins, generator=generator, dtype=torch.int64).int().cuda()
+    pos = torch.linspace(
+        -7.25, 11.75, 2 * num_pins, dtype=dtype, device="cuda")
+    lam = torch.linspace(
+        -0.375, 0.625, 2 * num_pins, dtype=dtype, device="cuda")
+    rho = torch.linspace(1.25, 3.75, len(degrees),
+                         dtype=dtype, device="cuda")
+    weights = torch.linspace(0.2, 0.7, len(degrees),
+                             dtype=dtype, device="cuda")
+    mask = torch.tensor([1, 1, 1, 1, 1, 0],
+                        dtype=torch.uint8, device="cuda")
+    rho_pin_net = mrw._rho_pin_net_index(starts)
+    small, medium, large = mrw._degree_buckets(starts)
+    return (flat, starts, pos, lam, rho, rho_pin_net, weights, mask,
+            small, medium, large)
+
+
 class MoreauRangeWirelengthSortTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -142,6 +169,35 @@ class MoreauRangeWirelengthSortTest(unittest.TestCase):
             op(pos, lam, rho)
             op(pos, lam, rho)
 
+    def test_residual_autograd_contract_and_none_materialization(self):
+        flat, starts, pos, lam, rho, weights, mask = make_inputs(
+            torch.device("cpu"))
+        pin = pos.clone().requires_grad_(True)
+        op = mrw.MoreauRangeWirelength(flat, starts, weights, mask, 1, 3)
+        wl, residual = op(pin, lam, rho)
+        self.assertFalse(residual.requires_grad)
+        with self.assertRaises(RuntimeError):
+            residual.backward(torch.ones_like(residual))
+        with mock.patch("torch.any",
+                        side_effect=AssertionError("materialized dout_d")):
+            wl.backward()
+
+        class _BackwardContext(object):
+            pass
+
+        ctx = _BackwardContext()
+        d = torch.tensor([2.0, -3.0])
+        rho_pin = torch.tensor([4.0, 5.0])
+        ctx.saved_tensors = (d, rho_pin)
+        ctx.needs_input_grad = (True,) * 13
+        grads = mrw.MoreauRangeWirelengthFunction.backward(
+            ctx, torch.tensor(2.0), torch.zeros_like(d))
+        self.assertTrue(torch.equal(grads[0], torch.tensor([16.0, -30.0])))
+        with self.assertRaisesRegex(
+                RuntimeError, r"residual output d is marked non-differentiable"):
+            mrw.MoreauRangeWirelengthFunction.backward(
+                ctx, torch.tensor(2.0), torch.tensor([0.0, 1.0]))
+
     def test_degree9_nan_does_not_crash(self):
         device = torch.device("cpu")
         flat = torch.tensor([8, 0, 7, 1, 6, 2, 5, 3, 4],
@@ -163,6 +219,124 @@ class MoreauRangeWirelengthSortTest(unittest.TestCase):
     @unittest.skipUnless(CUDA_FOUND and torch.cuda.is_available(), "no CUDA")
     def test_cuda_frozen(self):
         self.assert_frozen(torch.device("cuda"))
+
+    @unittest.skipUnless(CUDA_FOUND and torch.cuda.is_available(), "no CUDA")
+    def test_cuda_bucket_boundaries_and_nonunit_backward_match_reference(self):
+        cuda = mrw.moreau_range_wirelength_cuda
+        for dtype in (torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                args = make_cuda_boundary_inputs(dtype)
+                (flat, starts, pos, lam, rho, rho_pin_net, weights, mask,
+                 small, medium, large) = args
+                actual = cuda.forward(
+                    pos, lam, flat, starts, rho, rho_pin_net, weights, mask,
+                    small, medium, large, 1, 3)
+                reference = cuda._forward_reference_for_test(
+                    pos, lam, flat, starts, rho, rho_pin_net, weights, mask,
+                    1, 3)
+                torch.cuda.synchronize()
+                for got, want in zip(actual, reference):
+                    self.assertTrue(torch.equal(got, want))
+
+                scale = torch.tensor(1.3, dtype=dtype, device="cuda")
+                actual_grad = cuda.backward(scale, actual[2], actual[1])
+                reference_grad = scale * reference[2] * reference[1]
+                torch.cuda.synchronize()
+                self.assertTrue(torch.equal(actual_grad, reference_grad))
+
+    @unittest.skipUnless(CUDA_FOUND and torch.cuda.is_available(), "no CUDA")
+    def test_cuda_double_power_of_two_neighbor_matches_old_host_reduction(self):
+        cuda = mrw.moreau_range_wirelength_cuda
+        values = [float.fromhex("0x1.fffffffc00002p+23")]
+        values.extend(
+            [float.fromhex("0x1.f9add36fa2da7p+20")] * 127)
+        partial = torch.tensor(values, dtype=torch.float64, device="cuda")
+        actual = cuda._deterministic_reduce_for_test(partial)
+        reference = cuda._host_reference_reduce_for_test(partial)
+        self.assertTrue(torch.equal(actual, reference))
+        self.assertEqual(actual.item().hex(), "0x1.0add3be441ca6p+28")
+
+    @unittest.skipUnless(CUDA_FOUND and torch.cuda.is_available(), "no CUDA")
+    def test_cuda_exact_integer_capacity_guard(self):
+        cuda = mrw.moreau_range_wirelength_cuda
+        review_absmax = float.fromhex("0x1.5555555555556p+61")
+        review_case = torch.full(
+            (3,), review_absmax, dtype=torch.float64, device="cuda")
+        with self.assertRaisesRegex(
+                RuntimeError, r"absmax=.*num_nets=3.*scale=1"):
+            cuda._deterministic_reduce_for_test(review_case)
+
+        ordinary = torch.full(
+            (1_000_000,), 1e5, dtype=torch.float64, device="cuda")
+        actual = cuda._deterministic_reduce_for_test(ordinary)
+        self.assertEqual(actual.item(), 1e11)
+
+    @unittest.skipUnless(CUDA_FOUND and torch.cuda.is_available(), "no CUDA")
+    def test_cuda_deterministic_reduction_contract_fail_fast(self):
+        cuda = mrw.moreau_range_wirelength_cuda
+        overflow = torch.tensor(
+            [5e18, 5e18], dtype=torch.float64, device="cuda")
+        with self.assertRaisesRegex(
+                RuntimeError, r"absmax=.*num_nets=2.*scale=1"):
+            cuda._deterministic_reduce_for_test(overflow)
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value):
+                nonfinite = torch.tensor(
+                    [1.0, value], dtype=torch.float64, device="cuda")
+                with self.assertRaisesRegex(
+                        RuntimeError, r"absmax=.*num_nets=2"):
+                    cuda._deterministic_reduce_for_test(nonfinite)
+
+    @unittest.skipUnless(CUDA_FOUND and torch.cuda.is_available(), "no CUDA")
+    def test_cuda_single_item_scale_domain_guard(self):
+        cuda = mrw.moreau_range_wirelength_cuda
+        huge = torch.full(
+            (2,), torch.finfo(torch.float64).max,
+            dtype=torch.float64, device="cuda")
+        with self.assertRaisesRegex(
+                RuntimeError,
+                r"item out of int64 range before scale; absmax=.*num_nets=2"):
+            cuda._deterministic_reduce_for_test(huge)
+
+        exact_limit = torch.tensor(
+            [float(1 << 63)], dtype=torch.float64, device="cuda")
+        with self.assertRaisesRegex(
+                RuntimeError,
+                r"item out of int64 range before scale; absmax=.*num_nets=1"):
+            cuda._deterministic_reduce_for_test(exact_limit)
+
+        # 2^63-1024 is the greatest binary64 below 2^63.  The scale is one,
+        # its ceil fits in int64, and a single-item deterministic reduction
+        # therefore remains admissible.
+        below_limit = torch.tensor(
+            [float.fromhex("0x1.fffffffffffffp+62")],
+            dtype=torch.float64, device="cuda")
+        actual = cuda._deterministic_reduce_for_test(below_limit)
+        self.assertTrue(torch.equal(actual, below_limit[0]))
+
+    @unittest.skipUnless(CUDA_FOUND and torch.cuda.is_available(), "no CUDA")
+    def test_cuda_empty_input_returns_zero(self):
+        cuda = mrw.moreau_range_wirelength_cuda
+        for dtype in (torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                empty = torch.empty(0, dtype=dtype, device="cuda")
+                actual = cuda._deterministic_reduce_for_test(empty)
+                reference = cuda._host_reference_reduce_for_test(empty)
+                self.assertTrue(torch.equal(actual, reference))
+                self.assertEqual(actual.item(), 0.0)
+
+                flat = torch.empty(0, dtype=torch.int32, device="cuda")
+                starts = torch.zeros(1, dtype=torch.int32, device="cuda")
+                weights = torch.empty(0, dtype=dtype, device="cuda")
+                mask = torch.empty(0, dtype=torch.uint8, device="cuda")
+                pin = empty.detach().requires_grad_(True)
+                op = mrw.MoreauRangeWirelength(
+                    flat, starts, weights, mask, 1, 1).cuda()
+                wl, residual = op(pin, empty, weights)
+                wl.backward(torch.tensor(1.3, dtype=dtype, device="cuda"))
+                self.assertEqual(wl.item(), 0.0)
+                self.assertEqual(residual.numel(), 0)
+                self.assertEqual(pin.grad.numel(), 0)
 
 
 if __name__ == "__main__":

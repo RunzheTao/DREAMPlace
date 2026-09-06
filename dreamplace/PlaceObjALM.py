@@ -4,6 +4,7 @@
 #         Moreau WL + ePlace electrostatic density when alm.density_model=eplace.
 #
 
+import hashlib
 import logging
 import math
 
@@ -889,6 +890,8 @@ class PlaceObjALM(nn.Module):
         self.net_weights = data_collections.net_weights
         self.flat_netpin = data_collections.flat_net2pin_map
         self.netpin_start = data_collections.flat_net2pin_start_map
+        self._init_static_pws_cache()
+        self._refresh_inactive_net_mask_snapshot()
         self.p7_net_mask_deg2 = None
         self.p7_net_mask_deg3_5 = None
         if self.p7_log:
@@ -935,6 +938,11 @@ class PlaceObjALM(nn.Module):
         self.nu = torch.zeros(num_bins, dtype=dtype, device=device)
         self.rho_bar = torch.tensor(1.0, dtype=dtype, device=device)
         self.sigma = torch.tensor(1.0, dtype=dtype, device=device)
+        if self.density_model == "eplace":
+            object.__setattr__(self, "_eplace_zero_act", torch.zeros_like(self.nu))
+            object.__setattr__(
+                self, "_eplace_zero_scalar",
+                torch.zeros((), dtype=dtype, device=device))
         self._rebuild_rho_net()
 
         self.moreau_op = moreau_range_wirelength.MoreauRangeWirelength(
@@ -1929,7 +1937,52 @@ class PlaceObjALM(nn.Module):
         frac = min(1.0, max(0.0, frac))
         return self.mu0 * (tail + (1.0 - tail) * frac)
 
+    def _refresh_inactive_net_mask_snapshot(self):
+        """Refresh the derived inactive mask and its live-tensor snapshot."""
+        mask = self.net_mask
+        object.__setattr__(self, "_net_mask_snapshot_ref", mask)
+        object.__setattr__(self, "_net_mask_snapshot_data_ptr", mask.data_ptr())
+        object.__setattr__(self, "_net_mask_snapshot_version",
+                           int(mask._version))
+        object.__setattr__(self, "_inactive_net_mask", mask == 0)
+
+    def _sync_net_mask_consumers(self):
+        """Retarget every op that keeps a direct net_mask tensor reference."""
+        mask = self.net_mask
+        moreau_op = getattr(self, "moreau_op", None)
+        if moreau_op is not None:
+            moreau_op.net_mask = mask
+        tail_op = getattr(self, "tail_op", None)
+        if tail_op is not None:
+            tail_op.net_mask = mask
+        stwl_op = getattr(self, "stwl_op", None)
+        if stwl_op is not None:
+            stwl_op.net_mask = mask.cpu()
+
+    def _validate_inactive_net_mask_snapshot(self):
+        mask = self.net_mask
+        if (mask is not self._net_mask_snapshot_ref
+                or mask.data_ptr() != self._net_mask_snapshot_data_ptr
+                or int(mask._version) != self._net_mask_snapshot_version):
+            self._refresh_inactive_net_mask_snapshot()
+            self._sync_net_mask_consumers()
+
     def _rebuild_rho_net(self):
+        """Rebuild per-net rho after supported net-mask changes.
+
+        The supported range is limited to ``rho_net``/the inactive mask and the
+        direct ``net_mask`` references of the Moreau, tail, and STWL ops:
+        rebinding ``self.net_mask`` and ordinary PyTorch in-place writes make
+        those consumers follow the live mask before rho is rebuilt.
+
+        ``tail_gate``, TSRF ``eligible_e``, and the masks held by DP ops
+        (GlobalSwap, KReorder, and ISM) are construction-time snapshots.  This
+        matches 045ca8e baseline behavior and is outside this contract.  Writes
+        through ``.data`` or a native raw pointer are also unsupported because
+        they may not advance ``_version``; no runtime generation/hash mechanism
+        is provided for such writes.
+        """
+        self._validate_inactive_net_mask_snapshot()
         # R18-C: "degree" reuses the same frozen-s_e division branch as "span";
         # only the way s_e is measured differs (calibrate_rho_net_scale).
         use_scale = (self.rho_net_scale in ("span", "degree")
@@ -1938,6 +1991,17 @@ class PlaceObjALM(nn.Module):
             # R19: what was frozen is the base b_e; the effective s_e is
             # rebuilt at the live homotopy progress on every rho_bar move.
             self.s_net = self._anneal_s_net()
+        if not use_scale and self.rho_mid_h == 1.0:
+            rho_buffer = self.__dict__.get("rho_net")
+            if rho_buffer is None:
+                rho_buffer = torch.empty_like(self.net_weights)
+                object.__setattr__(self, "rho_net", rho_buffer)
+            if self.per_net_rho:
+                torch.mul(self.net_weights, self.rho_bar, out=rho_buffer)
+            else:
+                rho_buffer.fill_(float(self.rho_bar))
+            rho_buffer.masked_fill_(self._inactive_net_mask, 1.0)
+            return
         if not use_scale:
             if self.per_net_rho:
                 rho_net = self.net_weights * self.rho_bar
@@ -1957,8 +2021,13 @@ class PlaceObjALM(nn.Module):
                    & (counts <= self.rho_mid_kmax)
                    & (self.net_mask != 0))
             rho_net = torch.where(mid, rho_net * self.rho_mid_h, rho_net)
-        inactive = self.net_mask == 0
-        self.rho_net = torch.where(inactive, torch.ones_like(rho_net), rho_net)
+        rebuilt = torch.where(
+            self._inactive_net_mask, torch.ones_like(rho_net), rho_net)
+        rho_buffer = self.__dict__.get("rho_net")
+        if rho_buffer is None or rho_buffer.shape != rebuilt.shape:
+            object.__setattr__(self, "rho_net", rebuilt)
+        else:
+            rho_buffer.copy_(rebuilt)
 
     def set_rho_homotopy(self, rho0, rho_end):
         """R19: pin the endpoints the anneal progress p is measured against.
@@ -2015,8 +2084,11 @@ class PlaceObjALM(nn.Module):
         return torch.where(active, s_e, torch.ones_like(s_e))
 
     def set_rho_bar(self, rho_bar):
-        self.rho_bar = torch.as_tensor(
-            rho_bar, dtype=self.rho_net.dtype, device=self.rho_net.device)
+        if torch.is_tensor(rho_bar):
+            self.rho_bar.copy_(rho_bar.to(
+                dtype=self.rho_bar.dtype, device=self.rho_bar.device))
+        else:
+            self.rho_bar.fill_(rho_bar)
         self._rebuild_rho_net()
 
     def effective_n_eff(self):
@@ -2432,15 +2504,83 @@ class PlaceObjALM(nn.Module):
             return self.net_weights
         return torch.ones_like(self.net_weights)
 
+    @staticmethod
+    def _tensor_sha256(tensor):
+        raw = tensor.detach().contiguous().cpu().numpy().tobytes()
+        return hashlib.sha256(raw).hexdigest()
+
+    def _init_static_pws_cache(self):
+        """Cache PWS(net_weights) and pin its immutable-source contract.
+
+        Runtime ``.data`` or native raw-pointer weight mutation is unsupported.
+        The ALM entry rejects the repository's runtime timing-weighting switch;
+        the final SHA check is only a diagnostic backstop, not runtime cache
+        invalidation or support for dynamic weights.
+        """
+        weights = self.net_weights
+        with torch.no_grad():
+            pws = self.pws_op(weights).detach()
+        object.__setattr__(self, "_pws_cache_weights_ref", weights)
+        object.__setattr__(self, "_pws_cache_data_ptr", weights.data_ptr())
+        object.__setattr__(self, "_pws_cache_version", int(weights._version))
+        object.__setattr__(self, "_pws_cache_checks", 0)
+        object.__setattr__(self, "_cached_pws_net_weights", pws)
+        object.__setattr__(self, "_cached_pws_max", float(pws.max()))
+        digest = self._tensor_sha256(weights)
+        object.__setattr__(self, "_pws_cache_sha256", digest)
+        logging.info(
+            "ALM static PWS cache net_weights_sha256=%s version=%d pws_max=%g" %
+            (digest, self._pws_cache_version, self._cached_pws_max))
+
+    def _assert_static_pws_cache(self):
+        weights = self.net_weights
+        if (weights is not self._pws_cache_weights_ref
+                or weights.data_ptr() != self._pws_cache_data_ptr
+                or int(weights._version) != self._pws_cache_version):
+            raise RuntimeError(
+                "net_weights changed after static PWS cache construction")
+        object.__setattr__(
+            self, "_pws_cache_checks", self._pws_cache_checks + 1)
+
+    def cached_pws_max(self):
+        if not self.per_net_rho:
+            return float(self.pws_op(self.pws_weights()).max())
+        # Tensor identity/data_ptr/_version checks cannot observe .data writes
+        # or native raw-pointer writes.  The ALM-end SHA verification detects
+        # those content changes and raises RuntimeError; it is intentionally
+        # not a per-outer synchronization.
+        self._assert_static_pws_cache()
+        return self._cached_pws_max
+
+    def verify_static_pws_cache(self):
+        """Full end-of-arm hash proof; the per-outer path stays sync-free."""
+        self._assert_static_pws_cache()
+        digest = self._tensor_sha256(self.net_weights)
+        if digest != self._pws_cache_sha256:
+            raise RuntimeError(
+                "net_weights content hash changed after PWS cache construction")
+        logging.info(
+            "ALM static PWS verified checks=%d net_weights_sha256=%s version=%d" %
+            (self._pws_cache_checks, digest, int(self.net_weights._version)))
+
     def precondition_vector(self):
         if self.density_model == "eplace" and self.eplace_precond == "wa":
             # Phase 8: WA's own bracket clamp(pws_op(net_weights) + density_weight*area, 1).
             # Uses net_weights regardless of per_net_rho (WA PlaceObj.py always passes
             # net_weights); rho_bar is NOT in the bracket.
-            precond = (self.pws_op(self.net_weights) +
+            if hasattr(self, "_cached_pws_net_weights"):
+                self._assert_static_pws_cache()
+                pws = self._cached_pws_net_weights
+            else:
+                pws = self.pws_op(self.net_weights)
+            precond = (pws +
                        self.density_weight * self.data_collections.node_areas)
             return precond.clamp(min=1.0)
-        pws = self.pws_op(self.pws_weights())
+        if self.per_net_rho and hasattr(self, "_cached_pws_net_weights"):
+            self._assert_static_pws_cache()
+            pws = self._cached_pws_net_weights
+        else:
+            pws = self.pws_op(self.pws_weights())
         if self.density_model == "eplace":
             if self.eplace_precond == "wa_like":
                 # R17-D1: bracket is the rho_scaled bracket times 1/rho_bar, so
@@ -2518,7 +2658,7 @@ class PlaceObjALM(nn.Module):
             if obj.requires_grad:
                 obj.backward()
             precond = self.precondition_vector()
-            self.last_precond = precond.detach()
+            object.__setattr__(self, "last_precond", precond.detach())
             n = self.placedb.num_nodes
             if pos.grad is not None:
                 pos.grad[0:n].div_(precond)
@@ -2533,13 +2673,15 @@ class PlaceObjALM(nn.Module):
                     hi = lo + int(self.placedb.num_terminals)
                     pos.grad[lo:hi].zero_()
                     pos.grad[n + lo:n + hi].zero_()
-            self.last_d = d.detach()
-            self.last_g = None
-            self.last_act = torch.zeros_like(self.nu)
-            self.last_wl = wl.detach()
-            self.last_phr = torch.zeros((), dtype=wl.dtype, device=wl.device)
-            self.last_obj = obj.detach()
-            self.last_e = energy.detach()
+            object.__setattr__(self, "last_d", d.detach())
+            object.__setattr__(self, "last_g", None)
+            object.__setattr__(self, "last_act", self._eplace_zero_act)
+            object.__setattr__(self, "last_wl", wl.detach())
+            object.__setattr__(
+                self, "last_phr",
+                self._eplace_zero_scalar)
+            object.__setattr__(self, "last_obj", obj.detach())
+            object.__setattr__(self, "last_e", energy.detach())
             return obj, pos.grad
         phr, g = self.density_op(pos, self.nu, self.sigma, self.cap_eff)
         obj = wl_total + phr
@@ -2677,7 +2819,7 @@ class PlaceObjALM(nn.Module):
                 mu = UPPER_PCOF * torch.pow(
                     UPPER_PCOF, -delta_hpwl / ref_hpwl).clamp(
                         min=LOWER_PCOF, max=UPPER_PCOF)
-            self.density_weight *= mu
+            self.density_weight.mul_(mu)
         return mu
 
     def den_pace_hold(self, overflow_cur, overflow_prev, outer):

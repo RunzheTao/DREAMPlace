@@ -206,7 +206,7 @@ def update_eplace_density_weight_for_outer(model, hpwl, overflow_v, outer,
         ov_prev = None if outer == 0 else overflow_list[-1]
         pace_hold, pace_r = model.den_pace_hold(overflow_v, ov_prev, outer)
     if pace_hold:
-        model.eplace_prev_hpwl = hpwl
+        object.__setattr__(model, "eplace_prev_hpwl", hpwl)
     else:
         interval = max(int(model.eplace_weight_interval or 0), 1)
         if 1 % interval == 0:
@@ -218,9 +218,9 @@ def update_eplace_density_weight_for_outer(model, hpwl, overflow_v, outer,
                 model.update_density_weight_hpwl(
                     hpwl, model.eplace_prev_hpwl,
                     model.eplace_mu_iter)
-                model.eplace_mu_iter += 1
+                object.__setattr__(model, "eplace_mu_iter", model.eplace_mu_iter + 1)
             if do_mu_update:
-                model.eplace_prev_hpwl = hpwl
+                object.__setattr__(model, "eplace_prev_hpwl", hpwl)
             elif mu_cap > 0:
                 logging.info(
                     "ALM mu-cap outer=%d updates=%d cap=%d" %
@@ -395,15 +395,15 @@ class ALMPlace(BasicPlace.BasicPlace):
         alm = _alm_cfg(params)
         debug = logging.getLogger().isEnabledFor(logging.DEBUG) or (
             os.environ.get("ALM_DEBUG", "0") == "1")
-
         if params.global_place_flag:
+            if params.timing_opt_flag and params.enable_net_weighting:
+                raise RuntimeError("ALM static PWS cache does not support runtime net weighting; disable enable_net_weighting (or timing_opt_flag) before entering ALM")
             gp_wall_start = (time.time()
                              if alm.get("p7_log", 0) == 1 else None)
             model = PlaceObjALM.PlaceObjALM(
                 params, placedb, self.data_collections, self.op_collections
             ).to(self.data_collections.pos[0].device)
             eplace = model.density_model == "eplace"
-
             p7_hpwl_ops = None
             if model.p7_log:
                 original_obj_and_grad_fn = model.obj_and_grad_fn
@@ -728,7 +728,7 @@ class ALMPlace(BasicPlace.BasicPlace):
 
                 eps_used = float(eps)
                 inner_steps_k = resolve_inner_steps(alm, outer, inner_steps)
-                model._current_outer = outer
+                object.__setattr__(model, "_current_outer", outer)
                 if getattr(model, 'mu_update_cap_per_outer', 0) > 0:
                     model.eplace_mu_iter = 0
                 # F1 / F3(c/d): both arms; exactly one set_tail_overflow here.
@@ -1406,6 +1406,7 @@ class ALMPlace(BasicPlace.BasicPlace):
                 exit_reason = "budget"
                 iteration += 1
 
+            model.verify_static_pws_cache()
             if model.p7_log and p7_prev_outer >= 0:
                 log_p7_outer(
                     model, pos, p7_hpwl_ops, gp_wall_start, p7_prev_outer)
@@ -1527,7 +1528,7 @@ class ALMPlace(BasicPlace.BasicPlace):
         return float(model.density_weight) * grad_l1
 
     def _lipschitz(self, model):
-        pws_max = float(model.pws_op(model.pws_weights()).max())
+        pws_max = model.cached_pws_max()
         if model.density_model == "eplace":
             return max(float(model.rho_bar) * pws_max, 1e-12)
         nu_bar = max(float(model.nu.max()) if model.nu.numel() else 0.0,

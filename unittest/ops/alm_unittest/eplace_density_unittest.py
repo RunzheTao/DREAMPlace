@@ -615,6 +615,33 @@ class TestTE9RhoNetScale(unittest.TestCase):
             self.assertTrue(
                 torch.equal(model.rho_net, model.net_weights * model.rho_bar))
 
+    def test_runtime_net_mask_changes_refresh_inactive_snapshot(self):
+        model = _build_toy("eplace", nets=[[0, 1], [2, 3]])
+        model.net_mask[0] = 0
+        model.set_rho_bar(2.0)
+        self.assertTrue(torch.equal(
+            model.rho_net, torch.tensor([1.0, 2.0])))
+
+        model.net_mask[0] = 1
+        model.set_rho_bar(3.0)
+        self.assertTrue(torch.equal(
+            model.rho_net, torch.tensor([3.0, 3.0])))
+
+    def test_runtime_net_mask_rebind_retargets_moreau(self):
+        model = _build_toy(
+            "eplace", nets=[[0, 1], [2, 3]], tail_mode="wa",
+            stwl_mode="flute_mm")
+        model.net_mask = model.net_mask.to(torch.bool)
+        model.net_mask[0] = False
+        model.set_rho_bar(2.0)
+        self.assertIs(model.moreau_op.net_mask, model.net_mask)
+        self.assertIsNotNone(model.tail_op)
+        self.assertIs(model.tail_op.net_mask, model.net_mask)
+        self.assertIsNotNone(model.stwl_op)
+        self.assertIs(model.stwl_op.net_mask, model.net_mask)
+        self.assertTrue(torch.equal(
+            model.rho_net, torch.tensor([1.0, 2.0])))
+
     def test_span_manual_s_net_halves_rho(self):
         model = _build_toy("eplace", rho_net_scale="span")
         self.assertFalse(model.rho_net_scale_frozen)
