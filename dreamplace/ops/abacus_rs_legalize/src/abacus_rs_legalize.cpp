@@ -34,6 +34,14 @@ struct Cell {
   double width = 0;
 };
 
+struct MultiRowCell {
+  int id = -1;
+  double x1 = 0;
+  double y1 = 0;
+  double width = 0;
+  int row_span = 0;
+};
+
 struct Cluster {
   double x = 0;
   double e = 0;
@@ -104,6 +112,17 @@ struct AbacusRSStats {
   std::uint64_t side_closures = 0;
   std::uint64_t degraded_trials = 0;
   std::uint64_t infeasible_fast_skips = 0;
+  std::uint64_t multi_row_cells = 0;
+  double multi_row_max_disp_h = 0;
+  double multi_row_mean_disp_h = 0;
+  std::uint64_t non_integral_row_height_cells = 0;
+};
+
+struct MultiRowPlacement {
+  bool feasible = false;
+  double cost = std::numeric_limits<double>::infinity();
+  double x = 0;
+  int row = -1;
 };
 
 struct FrontierValue {
@@ -1022,6 +1041,297 @@ void verify_site_integral(double value, double unit, const std::string& what) {
   }
 }
 
+std::vector<std::pair<double, double>> intersect_multi_row_free_intervals(
+    const std::vector<Row>& rows, int start_row, int row_span,
+    double cell_width) {
+  std::vector<std::pair<double, double>> common;
+  const Row& first_row = rows.at(static_cast<std::size_t>(start_row));
+  common.reserve(first_row.segments.size());
+  for (const Segment& segment : first_row.segments) {
+    if (segment.xh - segment.xl + kTol >= cell_width) {
+      common.push_back({segment.xl, segment.xh});
+    }
+  }
+
+  for (int offset = 1; offset < row_span && !common.empty(); ++offset) {
+    const Row& row = rows.at(static_cast<std::size_t>(start_row + offset));
+    std::vector<std::pair<double, double>> next;
+    next.reserve(std::min(common.size(), row.segments.size()));
+    std::size_t common_id = 0;
+    std::size_t segment_id = 0;
+    while (common_id < common.size() && segment_id < row.segments.size()) {
+      const auto& interval = common[common_id];
+      const Segment& segment = row.segments[segment_id];
+      const double left = std::max(interval.first, segment.xl);
+      const double right = std::min(interval.second, segment.xh);
+      if (right - left + kTol >= cell_width) {
+        next.push_back({left, right});
+      }
+      if (interval.second < segment.xh) {
+        ++common_id;
+      } else {
+        ++segment_id;
+      }
+    }
+    common.swap(next);
+  }
+  return common;
+}
+
+bool nearest_site_in_intervals(
+    const std::vector<std::pair<double, double>>& intervals,
+    const MultiRowCell& cell, double xl, double site_width,
+    double* best_x, double* best_horizontal_cost) {
+  bool feasible = false;
+  double horizontal_cost = std::numeric_limits<double>::infinity();
+  double selected_x = 0;
+  for (const auto& interval : intervals) {
+    double rightmost_left = interval.second - cell.width;
+    if (!std::isfinite(rightmost_left) ||
+        rightmost_left < interval.first - kTol) {
+      continue;
+    }
+    rightmost_left = std::max(interval.first, rightmost_left);
+    const double target =
+        clamp_value(cell.x1, interval.first, rightmost_left);
+    const double site_ratio = (target - xl) / site_width;
+    if (!std::isfinite(site_ratio)) {
+      throw std::runtime_error("multi-row site ratio is not finite");
+    }
+    double snapped = xl + std::round(site_ratio) * site_width;
+    if (!std::isfinite(snapped)) {
+      throw std::runtime_error("multi-row snapped coordinate is not finite");
+    }
+    snapped = clamp_value(snapped, interval.first, rightmost_left);
+    verify_site_integral(snapped - xl, site_width,
+                         "multi-row cell coordinate");
+    const double dx = snapped - cell.x1;
+    const double cost = dx * dx;
+    if (!std::isfinite(cost)) {
+      throw std::runtime_error("multi-row horizontal displacement overflowed");
+    }
+    if (!feasible || cost < horizontal_cost) {
+      feasible = true;
+      horizontal_cost = cost;
+      selected_x = snapped;
+    }
+  }
+  if (feasible) {
+    *best_x = selected_x;
+    *best_horizontal_cost = horizontal_cost;
+  }
+  return feasible;
+}
+
+void subtract_multi_row_interval(Row& row, double left, double right,
+                                 double xl, double site_width) {
+  std::vector<Segment> remaining;
+  remaining.reserve(row.segments.size() + 1);
+  for (const Segment& segment : row.segments) {
+    if (right <= segment.xl + kTol || left >= segment.xh - kTol) {
+      remaining.push_back(segment);
+      continue;
+    }
+    if (left < segment.xl - kTol || right > segment.xh + kTol) {
+      throw std::runtime_error(
+          "multi-row placement is not contained in a free interval");
+    }
+    if (left - segment.xl + kTol >= site_width) {
+      Segment before;
+      before.xl = segment.xl;
+      before.xh = left;
+      remaining.push_back(before);
+    }
+    if (segment.xh - right + kTol >= site_width) {
+      Segment after;
+      after.xl = right;
+      after.xh = segment.xh;
+      remaining.push_back(after);
+    }
+  }
+  row.segments.swap(remaining);
+  row.max_segment_length = 0;
+  double previous_xh = -std::numeric_limits<double>::infinity();
+  for (const Segment& segment : row.segments) {
+    if (segment.xl < previous_xh - kTol) {
+      throw std::runtime_error(
+          "multi-row subtraction produced overlapping row segments");
+    }
+    verify_site_integral(segment.xl - xl, site_width,
+                         "multi-row segment left edge");
+    verify_site_integral(segment.xh - xl, site_width,
+                         "multi-row segment right edge");
+    const double length = segment.xh - segment.xl;
+    row.max_segment_length = std::max(
+        row.max_segment_length,
+        std::nextafter(length, std::numeric_limits<double>::infinity()));
+    previous_xh = segment.xh;
+  }
+}
+
+template <typename T>
+void place_multi_row_cells(const std::vector<MultiRowCell>& cells,
+                           std::vector<Row>& rows, T* x, T* y,
+                           double xl, double yl, double site_width,
+                           double row_height, AbacusRSStats* stats) {
+  double displacement_sum = 0;
+  for (const MultiRowCell& cell : cells) {
+    const int max_start =
+        static_cast<int>(rows.size()) - cell.row_span;
+    if (max_start < 0) {
+      throw std::runtime_error(
+          "no multi-row placement can accommodate cell id " +
+          std::to_string(cell.id) + ": cell is taller than the die");
+    }
+    const double clamped_y = clamp_value(cell.y1, yl, yl + max_start * row_height);
+    const double row_ratio = (clamped_y - yl) / row_height;
+    if (!std::isfinite(row_ratio) || row_ratio < 0 ||
+        row_ratio > static_cast<double>(max_start)) {
+      throw std::runtime_error("multi-row start row ratio is out of range");
+    }
+    const double rounded_start = clamp_value(
+        std::round(row_ratio), 0.0, static_cast<double>(max_start));
+    const int start_row = static_cast<int>(rounded_start);
+
+    MultiRowPlacement best;
+    for (int distance = 0; distance <= max_start; ++distance) {
+      int candidates[2] = {-1, -1};
+      int candidate_count = 0;
+      const int lower = start_row - distance;
+      const int upper = start_row + distance;
+      if (lower >= 0) candidates[candidate_count++] = lower;
+      if (distance != 0 && upper <= max_start) {
+        candidates[candidate_count++] = upper;
+      }
+      if (candidate_count == 0) continue;
+
+      double ring_min_vertical_cost =
+          std::numeric_limits<double>::infinity();
+      double vertical_costs[2] = {0, 0};
+      for (int i = 0; i < candidate_count; ++i) {
+        const double dy = yl + candidates[i] * row_height - cell.y1;
+        vertical_costs[i] = dy * dy;
+        if (!std::isfinite(vertical_costs[i])) {
+          throw std::runtime_error(
+              "multi-row vertical displacement overflowed");
+        }
+        ring_min_vertical_cost =
+            std::min(ring_min_vertical_cost, vertical_costs[i]);
+      }
+      // Both starts at the same |r-r0| are considered as one ring.  Using the
+      // ring minimum preserves the requested stop even when r0 is on the
+      // lower side of a fractional GP row and the upper start is closer.
+      if (best.feasible && ring_min_vertical_cost >= best.cost) break;
+
+      for (int i = 0; i < candidate_count; ++i) {
+        if (best.feasible && vertical_costs[i] >= best.cost) continue;
+        const auto intervals = intersect_multi_row_free_intervals(
+            rows, candidates[i], cell.row_span, cell.width);
+        double candidate_x = 0;
+        double horizontal_cost = 0;
+        if (!nearest_site_in_intervals(intervals, cell, xl, site_width,
+                                       &candidate_x, &horizontal_cost)) {
+          continue;
+        }
+        const double cost = horizontal_cost + vertical_costs[i];
+        if (!std::isfinite(cost)) {
+          throw std::runtime_error("multi-row displacement cost overflowed");
+        }
+        if (!best.feasible || cost < best.cost) {
+          best.feasible = true;
+          best.cost = cost;
+          best.x = candidate_x;
+          best.row = candidates[i];
+        }
+      }
+    }
+    if (!best.feasible) {
+      throw std::runtime_error(
+          "no multi-row placement can accommodate cell id " +
+          std::to_string(cell.id));
+    }
+
+    x[cell.id] = static_cast<T>(best.x);
+    y[cell.id] = static_cast<T>(yl + best.row * row_height);
+    const double placed_x = static_cast<double>(x[cell.id]);
+    const double placed_y = static_cast<double>(y[cell.id]);
+    const double placed_right = placed_x + cell.width;
+    if (!std::isfinite(placed_x) || !std::isfinite(placed_y) ||
+        !std::isfinite(placed_right)) {
+      throw std::runtime_error("multi-row output coordinate is not finite");
+    }
+    verify_site_integral(placed_x - xl, site_width,
+                         "multi-row cell output coordinate");
+    for (int offset = 0; offset < cell.row_span; ++offset) {
+      subtract_multi_row_interval(
+          rows.at(static_cast<std::size_t>(best.row + offset)),
+          placed_x, placed_right, xl, site_width);
+    }
+
+    const double displacement =
+        std::max(std::abs(placed_x - cell.x1),
+                 std::abs(placed_y - cell.y1)) /
+        row_height;
+    if (!std::isfinite(displacement)) {
+      throw std::runtime_error(
+          "multi-row normalized displacement is not finite");
+    }
+    displacement_sum += displacement;
+    stats->multi_row_max_disp_h =
+        std::max(stats->multi_row_max_disp_h, displacement);
+  }
+  stats->multi_row_cells = cells.size();
+  if (!cells.empty()) {
+    stats->multi_row_mean_disp_h = displacement_sum / cells.size();
+  }
+}
+
+void verify_output_in_real_subrows(
+    double out_x, double out_y, double width, int row_span,
+    double xl, double yl, double xh, double yh, double site_width,
+    double row_height, const std::vector<Row>& rows, int cell_id,
+    const char* kind) {
+  const double row_float = (out_y - yl) / row_height;
+  const double out_right = out_x + width;
+  const double out_top = out_y + row_span * row_height;
+  if (!std::isfinite(out_x) || !std::isfinite(out_y) ||
+      !std::isfinite(row_float) || !std::isfinite(out_right) ||
+      !std::isfinite(out_top) || out_x < xl - 1.0e-7 ||
+      out_right > xh + 1.0e-7 || out_y < yl - 1.0e-7 ||
+      out_top > yh + 1.0e-7 ||
+      std::abs(row_float - std::round(row_float)) > 1.0e-7) {
+    throw std::runtime_error(std::string(kind) +
+                             " output is non-finite, unaligned, or outside die");
+  }
+  verify_site_integral(out_x - xl, site_width,
+                       std::string(kind) + " output coordinate");
+  const double rounded_row = std::round(row_float);
+  const int max_start = static_cast<int>(rows.size()) - row_span;
+  if (max_start < 0 || rounded_row < 0 ||
+      rounded_row > static_cast<double>(max_start)) {
+    throw std::runtime_error(std::string(kind) +
+                             " output start row is outside the die");
+  }
+  const int start_row = static_cast<int>(rounded_row);
+  for (int offset = 0; offset < row_span; ++offset) {
+    bool inside_real_subrow = false;
+    for (const auto& subrow :
+         rows.at(static_cast<std::size_t>(start_row + offset)).subrows) {
+      if (out_x >= subrow.first - 1.0e-7 &&
+          out_right <= subrow.second + 1.0e-7) {
+        inside_real_subrow = true;
+        break;
+      }
+    }
+    if (!inside_real_subrow) {
+      throw std::runtime_error(
+          std::string(kind) +
+          " output lies outside every real subrow at id " +
+          std::to_string(cell_id));
+    }
+  }
+}
+
 }  // namespace
 
 template <typename T>
@@ -1046,6 +1356,7 @@ AbacusRSStats abacusRSLegalizationCPU(
       verify_search_env != nullptr && std::string(verify_search_env) != "0";
 
   std::vector<Cell> cells;
+  std::vector<MultiRowCell> multi_row_cells;
   std::vector<double> obs_x;
   std::vector<double> obs_y;
   std::vector<double> obs_w;
@@ -1069,6 +1380,7 @@ AbacusRSStats abacusRSLegalizationCPU(
     row_boxes.push_back(value);
   }
 
+  AbacusRSStats stats;
   for (int id = 0; id < num_nodes; ++id) {
     const double px = static_cast<double>(init_x[id]);
     const double py = static_cast<double>(init_y[id]);
@@ -1082,12 +1394,31 @@ AbacusRSStats abacusRSLegalizationCPU(
       throw std::runtime_error("invalid physical node position or size at id " +
                                std::to_string(id));
     }
-    const bool greedy_handled =
+    const bool movable_greedy_height =
         id < num_movable_nodes && height <= 5.0 * row_height + kTypeTol;
-    const bool single_row = std::abs(height - row_height) <= kTypeTol;
-    if (greedy_handled && single_row) {
+    const bool single_row =
+        movable_greedy_height && std::abs(height - row_height) <= kTypeTol;
+    if (single_row) {
       verify_site_integral(width, site_width, "cell width");
       cells.push_back({id, px, py, width});
+    } else if (movable_greedy_height) {
+      const double row_span_ratio = height / row_height;
+      const double rounded_row_span = std::round(row_span_ratio);
+      const bool integral_multi_rows =
+          std::isfinite(row_span_ratio) && rounded_row_span >= 2.0 &&
+          rounded_row_span <= 5.0 &&
+          std::abs(row_span_ratio - rounded_row_span) <= kTypeTol;
+      if (integral_multi_rows) {
+        verify_site_integral(width, site_width, "cell width");
+        const int row_span = static_cast<int>(rounded_row_span);
+        multi_row_cells.push_back({id, px, py, width, row_span});
+      } else {
+        ++stats.non_integral_row_height_cells;
+        obs_x.push_back(px);
+        obs_y.push_back(py);
+        obs_w.push_back(width);
+        obs_h.push_back(height);
+      }
     } else {
       obs_x.push_back(px);
       obs_y.push_back(py);
@@ -1100,6 +1431,11 @@ AbacusRSStats abacusRSLegalizationCPU(
     if (a.x1 != b.x1) return a.x1 < b.x1;
     return a.id < b.id;
   });
+  std::sort(multi_row_cells.begin(), multi_row_cells.end(),
+            [](const MultiRowCell& a, const MultiRowCell& b) {
+              if (a.x1 != b.x1) return a.x1 < b.x1;
+              return a.id < b.id;
+            });
 
   auto rows = build_rows(xl, yl, xh, yh, site_width, row_height, row_boxes,
                          obs_x, obs_y, obs_w, obs_h);
@@ -1119,8 +1455,12 @@ AbacusRSStats abacusRSLegalizationCPU(
     }
   }
 
+  if (!multi_row_cells.empty()) {
+    place_multi_row_cells(multi_row_cells, rows, x, y, xl, yl, site_width,
+                          row_height, &stats);
+  }
+
   std::vector<int> next_member(static_cast<std::size_t>(num_movable_nodes), -1);
-  AbacusRSStats stats;
   std::uint64_t total_rows_tried = 0;
   std::uint64_t max_rows_tried = 0;
   std::uint64_t rows_expanded_beyond_kmax = 0;
@@ -1463,6 +1803,13 @@ AbacusRSStats abacusRSLegalizationCPU(
           std::to_string(cell.id));
     }
   }
+  for (const MultiRowCell& cell : multi_row_cells) {
+    const double out_x = static_cast<double>(x[cell.id]);
+    const double out_y = static_cast<double>(y[cell.id]);
+    verify_output_in_real_subrows(
+        out_x, out_y, cell.width, cell.row_span, xl, yl, xh, yh,
+        site_width, row_height, rows, cell.id, "multi-row cell");
+  }
 
   stats.handled_cells = cells.size();
   double displacement_sum = 0;
@@ -1634,7 +1981,10 @@ std::vector<at::Tensor> abacus_rs_legalization_forward(
        static_cast<double>(stats.new_prunes),
        static_cast<double>(stats.side_closures),
        static_cast<double>(stats.degraded_trials),
-       static_cast<double>(stats.infeasible_fast_skips)},
+       static_cast<double>(stats.infeasible_fast_skips),
+       static_cast<double>(stats.multi_row_cells),
+       stats.multi_row_max_disp_h, stats.multi_row_mean_disp_h,
+       static_cast<double>(stats.non_integral_row_height_cells)},
       torch::TensorOptions().dtype(torch::kFloat64).device(torch::kCPU));
   return {pos_copy, stats_tensor};
 }

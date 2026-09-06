@@ -263,6 +263,59 @@ class AbacusRSLegalizeOpTest(unittest.TestCase):
                                       np.array([0, 0, 4, 0, 10, 0], dtype=dtype))
         assert_legal(self, result, size_x, size_y, 2, 3, 0, 0, 12, 20, 1, 10)
 
+    def test_two_and_three_row_cells_mix_with_fixed_and_single_row_cells(self):
+        dtype = np.float64
+        size_x = np.array([3, 2, 2, 1], dtype=dtype)
+        size_y = np.array([2, 3, 1, 3], dtype=dtype)
+        # Multi-row node 0 occupies [2,5] in rows 0--1.  Fixed node 3 blocks
+        # [5,6] in rows 0--2.  Multi-row node 1 occupies [7,9] in rows 1--3.
+        # The later single-row Abacus pass must therefore move node 2 away
+        # from node 0 while retaining a fully legal placement.
+        initial = torch.from_numpy(np.array(
+            [2, 7, 3, 5, 0.1, 1.1, 0, 0], dtype=dtype))
+        op = make_op(size_x, size_y, 0, 0, 12, 6, 1, 1, 3)
+        result = op(initial, initial)
+        self.assertIsNotNone(result)
+        np.testing.assert_array_equal(
+            result.numpy(), np.array([2, 7, 3, 5, 0, 1, 2, 0], dtype=dtype))
+        self.assertEqual(op.last_stats["multi_row_cells"], 2)
+        self.assertAlmostEqual(op.last_stats["multi_row_max_disp_h"], 0.1)
+        self.assertAlmostEqual(op.last_stats["multi_row_mean_disp_h"], 0.1)
+        for node_id in (0, 1):
+            self.assertEqual(result[len(size_x) + node_id].item() % 1, 0)
+        assert_legal(self, result, size_x, size_y, 3, 4,
+                     0, 0, 12, 6, 1, 1)
+
+    def test_multi_row_cell_without_common_capacity_fails_cleanly(self):
+        dtype = np.float64
+        size_x = np.array([5], dtype=dtype)
+        size_y = np.array([2], dtype=dtype)
+        initial = torch.from_numpy(np.array([0, 0], dtype=dtype))
+        before = initial.clone()
+        op = make_op(size_x, size_y, 0, 0, 4, 2, 1, 1, 1)
+        with self.assertLogs(level="WARNING") as captured:
+            result = op(initial, initial)
+        self.assertIsNone(result)
+        torch.testing.assert_close(initial, before, rtol=0, atol=0)
+        matching = [message for message in captured.output
+                    if "no multi-row placement can accommodate cell id 0" in message]
+        self.assertEqual(len(matching), 1)
+
+    def test_non_integral_movable_height_is_counted_as_obstacle(self):
+        dtype = np.float64
+        size_x = np.array([2, 2], dtype=dtype)
+        size_y = np.array([1.5, 1], dtype=dtype)
+        initial = torch.from_numpy(np.array([4, 4, 0, 0], dtype=dtype))
+        op = make_op(size_x, size_y, 0, 0, 10, 2, 1, 1, 2)
+        result = op(initial, initial)
+        self.assertIsNotNone(result)
+        np.testing.assert_array_equal(
+            result.numpy(), np.array([4, 2, 0, 0], dtype=dtype))
+        self.assertEqual(op.last_stats["non_integral_row_height_cells"], 1)
+        self.assertEqual(op.last_stats["multi_row_cells"], 0)
+        assert_legal(self, result, size_x, size_y, 2, 2,
+                     0, 0, 10, 2, 1, 1)
+
     def test_best_segment_uses_cluster_increment_not_static_distance(self):
         dtype = np.float64
         size_x = np.array([4, 4, 4, 4], dtype=dtype)
@@ -684,8 +737,7 @@ class AbacusRSLegalizeOpTest(unittest.TestCase):
                 {"DREAMPLACE_ABACUS_RS_VERIFY_SEGMENT_SEARCH": "1"}):
             result = op(initial, initial)
         self.assertIsNotNone(result)
-        self.assertGreater(
-            op.last_stats["new_prunes"] + op.last_stats["side_closures"], 0)
+        self.assertGreater(op.last_stats["side_closures"], 0)
 
     def test_nonfinite_candidate_envelope_executes_feasible_trial(self):
         length = np.ldexp(1.0, 513)

@@ -262,6 +262,10 @@ class AbacusRSLegalize(object):
             "side_closures": int(values[10]),
             "degraded_trials": int(values[11]),
             "infeasible_fast_skips": int(values[12]),
+            "multi_row_cells": int(values[13]),
+            "multi_row_max_disp_h": float(values[14]),
+            "multi_row_mean_disp_h": float(values[15]),
+            "non_integral_row_height_cells": int(values[16]),
         }
         logging.info(
             "AbacusRS segment search stats: checks %d, old_prunes %d, "
@@ -273,6 +277,15 @@ class AbacusRSLegalize(object):
             self.last_stats["side_closures"],
             self.last_stats["degraded_trials"],
             self.last_stats["infeasible_fast_skips"],
+        )
+        logging.info(
+            "AbacusRS multi-row stats: multi_row_cells %d, "
+            "multi_row_max_disp_h %.6g, multi_row_mean_disp_h %.6g, "
+            "non_integral_row_height_cells %d",
+            self.last_stats["multi_row_cells"],
+            self.last_stats["multi_row_max_disp_h"],
+            self.last_stats["multi_row_mean_disp_h"],
+            self.last_stats["non_integral_row_height_cells"],
         )
         return result.to(original_device)
 
