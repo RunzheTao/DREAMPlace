@@ -6,6 +6,8 @@
 #ifndef DREAMPLACE_MOREAU_RANGE_WIRELENGTH_COMMON_H
 #define DREAMPLACE_MOREAU_RANGE_WIRELENGTH_COMMON_H
 
+#include <algorithm>
+
 #include "utility/src/namespace.h"
 
 #ifdef __CUDACC__
@@ -57,6 +59,34 @@ ALM_HOST_DEVICE inline void insertion_argsort(const T* z, int degree,
   }
 }
 
+/// Preserve insertion-sort tie order while avoiding O(k^2) work on CPU nets.
+/// CUDA and small CPU nets deliberately retain the original implementation.
+template <typename T>
+ALM_HOST_DEVICE inline void stable_argsort(const T* z, int degree, int* order) {
+#if defined(__CUDA_ARCH__)
+  insertion_argsort(z, degree, order);
+#else
+  if (degree <= 8) {
+    insertion_argsort(z, degree, order);
+    return;
+  }
+  for (int i = 0; i < degree; ++i) {
+    if (z[i] != z[i]) {
+      insertion_argsort(z, degree, order);
+      return;
+    }
+  }
+  for (int i = 0; i < degree; ++i) {
+    order[i] = i;
+  }
+  std::sort(order, order + degree, [z](int lhs, int rhs) {
+    if (z[lhs] < z[rhs]) return true;
+    if (z[rhs] < z[lhs]) return false;
+    return lhs < rhs;
+  });
+#endif
+}
+
 /// Residual d = z - prox_{tau R}(z) via volume scan (proto _prox_residual_core).
 /// z is already reduce-before-shift centered.  Returns span of the prox point.
 /// Workspace arrays must each hold ``degree`` elements.
@@ -91,7 +121,7 @@ ALM_HOST_DEVICE inline T prox_residual_core(const T* z, int degree, T tau, T* d,
     return 0;  // collapse: span(p) = 0
   }
 
-  insertion_argsort(z, degree, order);
+  stable_argsort(z, degree, order);
   for (int i = 0; i < degree; ++i) {
     ascending[i] = z[order[i]];
   }
@@ -152,7 +182,7 @@ ALM_HOST_DEVICE inline void apply_side_k_spread(
   for (int i = 0; i < degree; ++i) {
     dloc[i] = static_cast<T>(0);
   }
-  insertion_argsort(z, degree, order);
+  stable_argsort(z, degree, order);
   int k_use = (side_k < degree) ? side_k : (degree - 1);
   T inv_k = static_cast<T>(1) / static_cast<T>(k_use);
   T lo_share = M_lo * inv_k;
@@ -179,8 +209,9 @@ ALM_HOST_DEVICE inline void apply_side_k_spread(
 template <typename T>
 ALM_HOST_DEVICE inline T net_axis_forward(
     const T* coord, const T* lam_axis, const int* flat_netpin, int begin,
-    int end, T rho_e, T weight, T* d_axis, T* z, T* dloc, int* order,
-    T* ascending, T* desc, T* d_sorted, int side_k = 1) {
+    int end, T rho_e, T weight, const T* rho_net, const int* rho_pin_net,
+    T* d_axis, T* rho_pin_axis, T* z, T* dloc, int* order, T* ascending,
+    T* desc, T* d_sorted, int side_k = 1) {
   int degree = end - begin;
   if (degree <= 0) {
     return 0;
@@ -207,6 +238,7 @@ ALM_HOST_DEVICE inline T net_axis_forward(
   for (int k = 0; k < degree; ++k) {
     int pin = flat_netpin[begin + k];
     d_axis[pin] = dloc[k];
+    rho_pin_axis[pin] = rho_net[rho_pin_net[pin]];
   }
   return weight * span + static_cast<T>(0.5) * rho_e * d2 -
          lam_sq / (static_cast<T>(2) * rho_e);

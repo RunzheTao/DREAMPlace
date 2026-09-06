@@ -11,14 +11,17 @@ DREAMPLACE_BEGIN_NAMESPACE
 template <typename T>
 int moreauForwardCudaLauncher(const T* pin_pos, const T* lam,
                               const int* flat_netpin, const int* netpin_start,
-                              const T* rho_net, const T* net_weights,
+                              const T* rho_net, const int* rho_pin_net,
+                              const T* net_weights,
                               const unsigned char* net_mask, int num_nets,
-                              int num_pins, int side_k, T* d, T* partial_wl);
+                              int num_pins, int side_k, T* d, T* rho_pin,
+                              T* partial_wl);
 
 std::vector<at::Tensor> moreau_range_wirelength_forward(
     at::Tensor pin_pos, at::Tensor lam, at::Tensor flat_netpin,
-    at::Tensor netpin_start, at::Tensor rho_net, at::Tensor net_weights,
-    at::Tensor net_mask, int deterministic_flag, int side_k) {
+    at::Tensor netpin_start, at::Tensor rho_net, at::Tensor rho_pin_net,
+    at::Tensor net_weights, at::Tensor net_mask, int deterministic_flag,
+    int side_k) {
   CHECK_FLAT_CUDA(pin_pos);
   CHECK_EVEN(pin_pos);
   CHECK_CONTIGUOUS(pin_pos);
@@ -30,6 +33,8 @@ std::vector<at::Tensor> moreau_range_wirelength_forward(
   CHECK_CONTIGUOUS(netpin_start);
   CHECK_FLAT_CUDA(rho_net);
   CHECK_CONTIGUOUS(rho_net);
+  CHECK_FLAT_CUDA(rho_pin_net);
+  CHECK_CONTIGUOUS(rho_pin_net);
   CHECK_FLAT_CUDA(net_weights);
   CHECK_CONTIGUOUS(net_weights);
   CHECK_FLAT_CUDA(net_mask);
@@ -37,7 +42,10 @@ std::vector<at::Tensor> moreau_range_wirelength_forward(
 
   int num_pins = pin_pos.numel() / 2;
   int num_nets = netpin_start.numel() - 1;
+  AT_ASSERTM(rho_pin_net.numel() == num_pins,
+             "rho_pin_net must have one entry per pin");
   at::Tensor d = at::zeros_like(pin_pos);
+  at::Tensor rho_pin = at::zeros_like(pin_pos);
   at::Tensor partial_wl = at::zeros({num_nets}, pin_pos.options());
 
   DREAMPLACE_DISPATCH_FLOATING_TYPES(
@@ -48,9 +56,11 @@ std::vector<at::Tensor> moreau_range_wirelength_forward(
             DREAMPLACE_TENSOR_DATA_PTR(flat_netpin, int),
             DREAMPLACE_TENSOR_DATA_PTR(netpin_start, int),
             DREAMPLACE_TENSOR_DATA_PTR(rho_net, scalar_t),
+            DREAMPLACE_TENSOR_DATA_PTR(rho_pin_net, int),
             DREAMPLACE_TENSOR_DATA_PTR(net_weights, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(net_mask, unsigned char), num_nets,
             num_pins, side_k, DREAMPLACE_TENSOR_DATA_PTR(d, scalar_t),
+            DREAMPLACE_TENSOR_DATA_PTR(rho_pin, scalar_t),
             DREAMPLACE_TENSOR_DATA_PTR(partial_wl, scalar_t));
       });
 
@@ -86,7 +96,7 @@ std::vector<at::Tensor> moreau_range_wirelength_forward(
   } else {
     wl = partial_wl.sum();
   }
-  return {wl, d};
+  return {wl, d, rho_pin};
 }
 
 DREAMPLACE_END_NAMESPACE

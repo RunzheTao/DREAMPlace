@@ -784,10 +784,10 @@ class ALMPlace(BasicPlace.BasicPlace):
                 g = model.last_g
                 act = model.last_act
                 collapse_stats = None
-                rho_pin = model.rho_pin()
                 if model.wl_dual == "none":
                     r_split = d
                 else:
+                    rho_pin = model.rho_pin()
                     if eplace:
                         # Must run before λ ← ρ⊙d; z uses the λ that produced last_d.
                         with torch.no_grad():
@@ -861,17 +861,24 @@ class ALMPlace(BasicPlace.BasicPlace):
                         logging.debug("ALM tail r1_all=%g" % r1_all)
                 if eplace:
                     e_val = 0.0 if model.last_e is None else float(model.last_e)
-                    t_bar = 1.0 / float(model.rho_bar)
-                    s_p50 = float(model.s_net.median())
+                    diag_outer = debug or (outer % 50 == 0)
+                    t_bar_log = "%g" % (1.0 / float(model.rho_bar))
+                    if diag_outer:
+                        s_p50_log = "%g" % float(model.s_net.median())
+                    else:
+                        s_p50_log = "NA"
                     # R17-D1 diagnostic: never enters backward, only appended on
                     # non-default precond arms so the default line stays byte-identical.
                     precond_suffix = ""
                     if (model.eplace_precond != "rho_scaled"
                             and model.last_precond is not None):
-                        pc = model.last_precond
-                        precond_suffix = (
-                            " precond=[%g,%g,%g]" %
-                            (float(pc.min()), float(pc.median()), float(pc.max())))
+                        if diag_outer:
+                            pc = model.last_precond
+                            precond_suffix = (
+                                " precond=[%g,%g,%g]" %
+                                (float(pc.min()), float(pc.median()), float(pc.max())))
+                        else:
+                            precond_suffix = " precond=NA"
                     pace_suffix = ""
                     if getattr(model, "den_pace_rule", "off") != "off":
                         r_log = float("nan") if pace_r is None else pace_r
@@ -889,10 +896,10 @@ class ALMPlace(BasicPlace.BasicPlace):
                     logging.info(
                         "ALM outer %d rho=%g density_weight=%g E=%s HPWL=%g "
                         "overflow=%g r1=%s inner=%d Phi=%s "
-                        "collapse_frac=%s t_bar=%g s_p50=%g%s%s%s" %
+                        "collapse_frac=%s t_bar=%s s_p50=%s%s%s%s" %
                         (outer, rho, float(model.density_weight), e_log, hpwl,
                          overflow_v, r1_log, inner_used, phi_log,
-                         collapse_log, t_bar, s_p50,
+                         collapse_log, t_bar_log, s_p50_log,
                          precond_suffix,
                          tail_log_suffix(model, overflow_v),
                          pace_suffix))
@@ -906,17 +913,22 @@ class ALMPlace(BasicPlace.BasicPlace):
                         # R19: p and the effective s_e spread in force during
                         # THIS round's solve (rho advances further down).
                         # Only the annealing arm emits it.
-                        s_act = model.s_net[model.net_mask != 0].to(
-                            dtype=torch.float64)
-                        sq = torch.quantile(
-                            s_act,
-                            torch.tensor([0.5, 0.9], dtype=torch.float64,
-                                         device=s_act.device))
+                        if diag_outer:
+                            s_act = model.s_net[model.net_mask != 0].to(
+                                dtype=torch.float64)
+                            sq = torch.quantile(
+                                s_act,
+                                torch.tensor([0.5, 0.9], dtype=torch.float64,
+                                             device=s_act.device))
+                            anneal_stats = ("%g" % float(sq[0]),
+                                            "%g" % float(sq[1]),
+                                            "%g" % float(model.s_net.max()))
+                        else:
+                            anneal_stats = ("NA", "NA", "NA")
                         logging.info(
-                            "ALM eplace degree anneal outer=%d p=%g s_p50=%g "
-                            "s_p90=%g s_max=%g rho=%g" %
-                            (outer, model.rho_anneal_p, float(sq[0]),
-                             float(sq[1]), float(model.s_net.max()), rho))
+                            "ALM eplace degree anneal outer=%d p=%g s_p50=%s "
+                            "s_p90=%s s_max=%s rho=%g" %
+                            ((outer, model.rho_anneal_p) + anneal_stats + (rho,)))
                     residuals = ({"r1": r1, "r2": 0.0, "r3": 0.0, "r4": 0.0}
                                  if model.wl_dual != "none" else "NA")
                     kkt_declared = False

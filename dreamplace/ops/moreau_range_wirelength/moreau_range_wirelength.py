@@ -21,23 +21,42 @@ def _rho_pin(rho_net, netpin_start, num_pins, pin_pos):
     return torch.cat([rho_by_pin, rho_by_pin], dim=0).to(dtype=pin_pos.dtype)
 
 
+def _rho_pin_net_index(netpin_start):
+    counts = netpin_start[1:] - netpin_start[:-1]
+    net_ids = torch.arange(
+        counts.numel(), dtype=torch.int32, device=counts.device)
+    return torch.repeat_interleave(net_ids, counts).contiguous()
+
+
 class MoreauRangeWirelengthFunction(Function):
     @staticmethod
     def forward(ctx, pin_pos, lam, flat_netpin, netpin_start, rho_net,
-                net_weights, net_mask, deterministic_flag, side_k=1):
+                net_weights, net_mask, deterministic_flag, side_k=1,
+                rho_pin_net=None):
         pin_pos_flat = pin_pos.view(pin_pos.numel())
         lam_flat = lam.view(lam.numel())
+        if rho_pin_net is None:
+            # Compatibility path for the historical 8/9-position apply API.
+            # Keep its exact Python rho expansion; nn.Module passes the cached
+            # final argument and never enters this per-forward path.
+            rho_pin = _rho_pin(
+                rho_net, netpin_start, pin_pos_flat.numel() // 2, pin_pos_flat)
+            rho_pin_net = _rho_pin_net_index(netpin_start)
+        else:
+            rho_pin = None
         if pin_pos_flat.is_cuda:
             func = moreau_range_wirelength_cuda.forward
-            wl, d = func(pin_pos_flat, lam_flat, flat_netpin, netpin_start,
-                         rho_net, net_weights, net_mask, int(deterministic_flag),
-                         int(side_k))
+            wl, d, native_rho_pin = func(
+                pin_pos_flat, lam_flat, flat_netpin, netpin_start, rho_net,
+                rho_pin_net, net_weights, net_mask, int(deterministic_flag),
+                int(side_k))
         else:
             func = moreau_range_wirelength_cpp.forward
-            wl, d = func(pin_pos_flat, lam_flat, flat_netpin, netpin_start,
-                         rho_net, net_weights, net_mask, int(side_k))
-        rho_pin = _rho_pin(rho_net, netpin_start, pin_pos_flat.numel() // 2,
-                           pin_pos_flat)
+            wl, d, native_rho_pin = func(
+                pin_pos_flat, lam_flat, flat_netpin, netpin_start, rho_net,
+                rho_pin_net, net_weights, net_mask, int(side_k))
+        if rho_pin is None:
+            rho_pin = native_rho_pin
         ctx.save_for_backward(d, rho_pin)
         ctx.mark_non_differentiable(d)
         return wl, d
@@ -51,7 +70,9 @@ class MoreauRangeWirelengthFunction(Function):
         d, rho_pin = ctx.saved_tensors
         scale = dout_wl.to(dtype=d.dtype, device=d.device)
         grad_pin = scale * rho_pin * d
-        return grad_pin, None, None, None, None, None, None, None, None
+        grads = (grad_pin, None, None, None, None, None, None, None, None,
+                 None)
+        return grads[:len(ctx.needs_input_grad)]
 
 
 class MoreauRangeWirelength(nn.Module):
@@ -64,9 +85,14 @@ class MoreauRangeWirelength(nn.Module):
         self.net_mask = net_mask
         self.deterministic_flag = int(deterministic_flag)
         self.side_k = int(side_k)
+        # Static expansion index.  The native forward uses it while already
+        # visiting every pin, eliminating the per-forward Python materialization.
+        self.register_buffer(
+            "rho_pin_net", _rho_pin_net_index(netpin_start),
+            persistent=False)
 
     def forward(self, pin_pos, lam, rho_net):
         return MoreauRangeWirelengthFunction.apply(
             pin_pos, lam, self.flat_netpin, self.netpin_start, rho_net,
             self.net_weights, self.net_mask, self.deterministic_flag,
-            self.side_k)
+            self.side_k, self.rho_pin_net)
