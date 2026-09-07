@@ -209,6 +209,8 @@ class TestTE0DefaultPhr(unittest.TestCase):
         self.assertEqual(payload["alm"]["default"]["rho_net_scale"], "off")
         self.assertEqual(payload["alm"]["default"]["rho_net_scale_clip"], [0.2, 5.0])
         self.assertEqual(payload["alm"]["default"]["eplace_precond"], "rho_scaled")
+        self.assertEqual(payload["alm"]["default"]["den_law"], "eplace")
+        self.assertEqual(payload["alm"]["default"]["collapse_diag"], 0)
 
     def test_default_has_no_eplace_op(self):
         model = _build_toy("phr")
@@ -220,6 +222,8 @@ class TestTE0DefaultPhr(unittest.TestCase):
         model = _build_toy("phr")
         obj = pom.PlaceObjALM.__new__(pom.PlaceObjALM)
         self.assertEqual(pom.PlaceObjALM._parse_density_model({}), "phr")
+        self.assertEqual(model.den_law, "eplace")
+        self.assertEqual(model.collapse_diag, 0)
         self.assertIs(model.eplace_op, None)
         del obj
 
@@ -345,6 +349,117 @@ class TestTE4MuFormula(unittest.TestCase):
         self.assertAlmostEqual(float(mu), float(expected), places=12)
         self.assertAlmostEqual(float(obj.density_weight),
                                2.0 * float(expected), places=12)
+
+
+class TestD1D2DensityLawAndCollapse(unittest.TestCase):
+    def _obj(self, density_weight):
+        obj = pom.PlaceObjALM.__new__(pom.PlaceObjALM)
+        obj.params = _NS(
+            RePlAce_ref_hpwl=350000,
+            RePlAce_LOWER_PCOF=0.95,
+            RePlAce_UPPER_PCOF=1.05)
+        obj.density_weight = torch.as_tensor(density_weight, dtype=torch.float64)
+        obj.den_law = "eplace"
+        obj.liao_density_d0 = None
+        obj.liao_density_a_prev = None
+        obj.last_e = None
+        return obj
+
+    @staticmethod
+    def _old_eplace_mu(cur, prev, iteration):
+        delta = cur - prev
+        if delta < 0:
+            return 1.05 * np.maximum(np.power(0.9999, float(iteration)), 0.98)
+        return 1.05 * torch.pow(
+            torch.tensor(1.05, dtype=torch.float64),
+            torch.tensor(-delta / 350000.0, dtype=torch.float64)).clamp(
+                min=0.95, max=1.05)
+
+    def test_eplace_is_bitwise_the_preexisting_formula(self):
+        for cur, prev, iteration in ((100.0, 250.0, 3),
+                                     (800000.0, 100000.0, 3)):
+            with self.subTest(cur=cur, prev=prev):
+                obj = self._obj([2.0])
+                expected_mu = self._old_eplace_mu(cur, prev, iteration)
+                expected_weight = obj.density_weight.clone() * expected_mu
+                actual_mu = obj.update_density_weight_hpwl(cur, prev, iteration)
+                self.assertTrue(torch.equal(
+                    torch.as_tensor(actual_mu, dtype=torch.float64),
+                    torch.as_tensor(expected_mu, dtype=torch.float64)))
+                self.assertTrue(torch.equal(obj.density_weight, expected_weight))
+
+    def test_liao_matches_eq15_for_four_density_updates(self):
+        obj = self._obj([100.0, 250.0])
+        obj.den_law = "liao"
+        densities = ([10.0, 20.0], [12.0, 25.0],
+                     [8.0, 16.0], [15.0, 30.0])
+        d0 = [float(v) for v in densities[0]]
+        expected_lambda = [100.0, 250.0]
+        expected_a = None
+        for k, density in enumerate(densities):
+            obj.update_density_weight_hpwl(
+                1.0, 1.0, k,
+                density_penalty=torch.tensor(density, dtype=torch.float64))
+            if k == 0:
+                expected_a = [0.01 * value for value in expected_lambda]
+            else:
+                expected_a = [
+                    (1.02 - (1.02 - 1.01) /
+                     (1.0 + math.log1p(2000.0 * dk / d0k))) * ak
+                    for dk, d0k, ak in zip(density, d0, expected_a)]
+            expected_lambda = [
+                value + increment
+                for value, increment in zip(expected_lambda, expected_a)]
+            torch.testing.assert_close(
+                obj.density_weight,
+                torch.tensor(expected_lambda, dtype=torch.float64),
+                rtol=0.0, atol=1e-12)
+
+    def test_liao_allows_zero_after_positive_d0(self):
+        initial = self._obj([100.0])
+        initial.den_law = "liao"
+        with self.assertRaisesRegex(ValueError, "initial density penalty"):
+            initial.update_density_weight_hpwl(
+                1.0, 1.0, 0,
+                density_penalty=torch.tensor([0.0], dtype=torch.float64))
+
+        obj = self._obj([100.0])
+        obj.den_law = "liao"
+        obj.update_density_weight_hpwl(
+            1.0, 1.0, 0,
+            density_penalty=torch.tensor([10.0], dtype=torch.float64))
+        obj.update_density_weight_hpwl(
+            1.0, 1.0, 1,
+            density_penalty=torch.tensor([0.0], dtype=torch.float64))
+        self.assertAlmostEqual(float(obj.density_weight), 102.01, places=12)
+
+    def test_collapse_diag_stats_separates_net_and_pin_buckets(self):
+        # The two axes together have valid degree-3/5 nets [3, 5, 3, 5].
+        # Only the degree-5 net on x collapses: 1/4 nets but 5/16 pins.
+        model = pom.PlaceObjALM.__new__(pom.PlaceObjALM)
+        model.netpin_start = torch.tensor([0, 2, 5, 10, 16], dtype=torch.int32)
+        valid = torch.tensor([True, True, True, True])
+        model.collapse_frac_stats = lambda pin_pos, d=None: {
+            "collapse_frac": 3.0 / 8.0,
+            "collapsed": [
+                torch.tensor([True, False, True, False]),
+                torch.tensor([False, False, False, True]),
+            ],
+            "valid": valid,
+        }
+        stats = model.collapse_diag_stats(None)
+        expected = {
+            "collapse_frac": 3.0 / 8.0,
+            "collapse_pin_frac": 13.0 / 32.0,
+            "collapse_deg2_net_frac": 1.0 / 2.0,
+            "collapse_deg2_pin_frac": 1.0 / 2.0,
+            "collapse_deg3_5_net_frac": 1.0 / 4.0,
+            "collapse_deg3_5_pin_frac": 5.0 / 16.0,
+            "collapse_deg6p_net_frac": 1.0 / 2.0,
+            "collapse_deg6p_pin_frac": 1.0 / 2.0,
+        }
+        for key, value in expected.items():
+            self.assertAlmostEqual(stats[key], value, places=12)
 
 
 class TestTE5WeightInterval(unittest.TestCase):

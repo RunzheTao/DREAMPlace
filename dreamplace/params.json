@@ -370,7 +370,9 @@
             "lambda_overflow_gate": "off",
             "rho_net_scale": "off",
             "rho_net_scale_clip": [0.2, 5.0],
-            "eplace_precond": "rho_scaled"
+            "eplace_precond": "rho_scaled",
+            "den_law": "eplace",
+            "collapse_diag": 0
     }
     },
 "macro_halo_y": {

@@ -228,6 +228,23 @@ def update_eplace_density_weight_for_outer(model, hpwl, overflow_v, outer,
     return pace_hold, pace_r
 
 
+def log_collapse_diag(outer, rho, stats):
+    """Emit the opt-in dual-free collapse diagnostic without solver state."""
+    logging.info(
+        "ALM collapse outer=%d t=%g net_frac=%g pin_frac=%g "
+        "deg2_net=%g deg2_pin=%g deg3_5_net=%g deg3_5_pin=%g "
+        "deg6p_net=%g deg6p_pin=%g" % (
+            outer, 1.0 / float(rho),
+            float(stats["collapse_frac"]),
+            float(stats["collapse_pin_frac"]),
+            float(stats["collapse_deg2_net_frac"]),
+            float(stats["collapse_deg2_pin_frac"]),
+            float(stats["collapse_deg3_5_net_frac"]),
+            float(stats["collapse_deg3_5_pin_frac"]),
+            float(stats["collapse_deg6p_net_frac"]),
+            float(stats["collapse_deg6p_pin_frac"])))
+
+
 def schedule_tail_for_outer(model, outer, ov):
     """F1 + F3(c/d): one set_tail_overflow + set_gamma_tail before inner.
 
@@ -690,6 +707,11 @@ class ALMPlace(BasicPlace.BasicPlace):
                           pos.data.clone().cpu().numpy())
             if model.p7_log:
                 p7_prev_outer = -1
+            collapse_diag_enabled = bool(
+                model.wl_dual == "none" and model.collapse_diag)
+            collapse_diag_last_outer = None
+            collapse_diag_last_rho = None
+            collapse_diag_last_logged = None
             for outer in range(outer_rounds):
                 if model.p7_log:
                     if p7_prev_outer >= 0:
@@ -784,6 +806,17 @@ class ALMPlace(BasicPlace.BasicPlace):
                 g = model.last_g
                 act = model.last_act
                 collapse_stats = None
+                if collapse_diag_enabled:
+                    collapse_diag_last_outer = outer
+                    collapse_diag_last_rho = rho
+                    if outer % 25 == 0:
+                        with torch.no_grad():
+                            pin_pos = model.pin_pos_op(pos)
+                            collapse_diag_stats = model.collapse_diag_stats(
+                                pin_pos, d=d)
+                        log_collapse_diag(
+                            outer, rho, collapse_diag_stats)
+                        collapse_diag_last_logged = outer
                 if model.wl_dual == "none":
                     r_split = d
                 else:
@@ -1405,6 +1438,17 @@ class ALMPlace(BasicPlace.BasicPlace):
                         break
                 exit_reason = "budget"
                 iteration += 1
+
+            if (collapse_diag_enabled
+                    and collapse_diag_last_outer is not None
+                    and collapse_diag_last_logged != collapse_diag_last_outer):
+                with torch.no_grad():
+                    pin_pos = model.pin_pos_op(pos)
+                    collapse_diag_stats = model.collapse_diag_stats(
+                        pin_pos, d=model.last_d)
+                log_collapse_diag(
+                    collapse_diag_last_outer, collapse_diag_last_rho,
+                    collapse_diag_stats)
 
             model.verify_static_pws_cache()
             if model.p7_log and p7_prev_outer >= 0:

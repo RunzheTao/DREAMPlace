@@ -222,6 +222,26 @@ def validate_den_pace_config(alm, params_stop_overflow, density_model,
             "'on', got %r" % (tail_two_phase,))
     return rule, ov_start, log_q, max_holds
 
+
+def validate_den_law_config(alm):
+    """Validate the opt-in density-weight update law."""
+    law = str(alm.get("den_law", "eplace"))
+    if law not in ("eplace", "liao"):
+        raise ValueError(
+            "alm.den_law must be 'eplace' or 'liao', got %r"
+            % (alm.get("den_law"),))
+    return law
+
+
+def validate_collapse_diag_config(alm):
+    """Validate the opt-in dual-free collapse diagnostic switch."""
+    value = alm.get("collapse_diag", 0)
+    if isinstance(value, bool) or value not in (0, 1):
+        raise ValueError(
+            "alm.collapse_diag must be 0 or 1, got %r" % (value,))
+    return int(value)
+
+
 def tail_eq_slack(mu_w, side_mass, opposite_mass_on_side):
     """F3(b): the EXACT residual the ±μw side identity can carry at finite γ.
 
@@ -316,6 +336,10 @@ class PlaceObjALM(nn.Module):
         if mode != "A":
             raise ValueError("alm.density_mode must be 'A', got %r" % (mode,))
         self.density_model = self._parse_density_model(alm)
+        self.den_law = validate_den_law_config(alm)
+        self.collapse_diag = validate_collapse_diag_config(alm)
+        self.liao_density_d0 = None
+        self.liao_density_a_prev = None
         self.eplace_op = None
         self.last_e = None
         self.eplace_weight_interval = int(alm.get("eplace_weight_interval", 0))
@@ -2241,6 +2265,47 @@ class PlaceObjALM(nn.Module):
             "valid": valid,
         }
 
+    @torch.no_grad()
+    def collapse_diag_stats(self, pin_pos, d=None):
+        """Extend collapse_frac_stats with pin- and degree-weighted fractions.
+
+        This is deliberately a diagnostic-only companion: the established
+        collapse_frac_stats path stays unchanged for existing dual arms.
+        """
+        stats = self.collapse_frac_stats(pin_pos, d=d)
+        counts = (self.netpin_start[1:] - self.netpin_start[:-1]).to(
+            dtype=torch.int64)
+        valid = stats["valid"]
+        n_valid_pins = 0
+        n_collapsed_pins = 0
+        buckets = (
+            ("deg2", counts == 2),
+            ("deg3_5", (counts >= 3) & (counts <= 5)),
+            ("deg6p", counts >= 6),
+        )
+        bucket_totals = {
+            name: {"net": [0, 0], "pin": [0, 0]}
+            for name, _mask in buckets
+        }
+        for collapsed in stats["collapsed"]:
+            n_valid_pins += int(counts[valid].sum())
+            n_collapsed_pins += int(counts[collapsed].sum())
+            for name, mask in buckets:
+                selected = valid & mask
+                bucket_totals[name]["net"][0] += int(selected.sum())
+                bucket_totals[name]["net"][1] += int((collapsed & mask).sum())
+                bucket_totals[name]["pin"][0] += int(counts[selected].sum())
+                bucket_totals[name]["pin"][1] += int(
+                    counts[collapsed & mask].sum())
+        stats["collapse_pin_frac"] = (
+            0.0 if n_valid_pins == 0 else
+            float(n_collapsed_pins) / float(n_valid_pins))
+        for name, measures in bucket_totals.items():
+            for measure, (total, collapsed) in measures.items():
+                stats["collapse_%s_%s_frac" % (name, measure)] = (
+                    0.0 if total == 0 else float(collapsed) / float(total))
+        return stats
+
     @staticmethod
     def rho_parity_should_release(ov_hist, ov0):
         """D2 latch predicate. ov_hist is measured overflows only (no dummy 1.0).
@@ -2797,10 +2862,54 @@ class PlaceObjALM(nn.Module):
              float(self.density_weight)))
         if pos.grad is not None:
             pos.grad.zero_()
+        # Eq. 15's lambda_0 belongs to this calibration.  A two-phase reset
+        # recalibrates density_weight, so it must also start a fresh sequence.
+        self.liao_density_d0 = None
+        self.liao_density_a_prev = None
         return self.density_weight
 
-    def update_density_weight_hpwl(self, cur_hpwl, prev_hpwl, iteration):
+    def update_density_weight_hpwl(self, cur_hpwl, prev_hpwl, iteration,
+                                   density_penalty=None):
         """RePlAce μ update copied from PlaceObj.update_density_weight_op_hpwl."""
+        if getattr(self, "den_law", "eplace") == "liao":
+            if density_penalty is None:
+                density_penalty = self.last_e
+            if density_penalty is None:
+                raise ValueError(
+                    "alm.den_law='liao' requires the eplace density penalty")
+            with torch.no_grad():
+                d_k = torch.as_tensor(
+                    density_penalty, dtype=self.density_weight.dtype,
+                    device=self.density_weight.device)
+                if d_k.shape != self.density_weight.shape:
+                    if d_k.numel() == 1:
+                        d_k = d_k.expand_as(self.density_weight)
+                    else:
+                        raise ValueError(
+                            "liao density penalty shape %s does not match "
+                            "density_weight shape %s" % (
+                                tuple(d_k.shape),
+                                tuple(self.density_weight.shape)))
+                if not bool(torch.isfinite(d_k).all()):
+                    raise ValueError(
+                        "liao density penalty must be finite")
+                if self.liao_density_d0 is None:
+                    if bool(d_k.le(0).any()):
+                        raise ValueError(
+                            "liao initial density penalty must be positive")
+                    self.liao_density_d0 = d_k.detach().clone()
+                    increment = (1.01 - 1.0) * self.density_weight.clone()
+                else:
+                    if bool(d_k.lt(0).any()):
+                        raise ValueError(
+                            "liao density penalty must be finite and nonnegative")
+                    factor = 1.02 - (1.02 - 1.01) / (
+                        1.0 + torch.log1p(
+                            2000.0 * d_k / self.liao_density_d0))
+                    increment = factor * self.liao_density_a_prev
+                self.density_weight.add_(increment)
+                self.liao_density_a_prev = increment.detach().clone()
+            return increment
         ref_hpwl = self.params.RePlAce_ref_hpwl
         LOWER_PCOF = self.params.RePlAce_LOWER_PCOF
         UPPER_PCOF = self.params.RePlAce_UPPER_PCOF
