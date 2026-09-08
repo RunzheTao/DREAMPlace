@@ -245,6 +245,16 @@ def log_collapse_diag(outer, rho, stats):
             float(stats["collapse_deg6p_pin_frac"])))
 
 
+def log_moreau_precond(outer, stats):
+    """Emit the direction-averaged pin-curvature diagnostic."""
+    logging.info(
+        "ALM precond outer=%d ratio_p10=%g ratio_p50=%g ratio_p90=%g "
+        "corr_deg=%g scale=%g" % (
+            outer, float(stats["ratio_p10"]), float(stats["ratio_p50"]),
+            float(stats["ratio_p90"]), float(stats["corr_deg"]),
+            float(stats["scale"])))
+
+
 def schedule_tail_for_outer(model, outer, ov):
     """F1 + F3(c/d): one set_tail_overflow + set_gamma_tail before inner.
 
@@ -712,6 +722,10 @@ class ALMPlace(BasicPlace.BasicPlace):
             collapse_diag_last_outer = None
             collapse_diag_last_rho = None
             collapse_diag_last_logged = None
+            moreau_precond_diag_enabled = bool(
+                model.collapse_diag and model.eplace_precond == "moreau")
+            moreau_precond_diag_last_outer = None
+            moreau_precond_diag_last_logged = None
             for outer in range(outer_rounds):
                 if model.p7_log:
                     if p7_prev_outer >= 0:
@@ -817,6 +831,12 @@ class ALMPlace(BasicPlace.BasicPlace):
                         log_collapse_diag(
                             outer, rho, collapse_diag_stats)
                         collapse_diag_last_logged = outer
+                if moreau_precond_diag_enabled:
+                    moreau_precond_diag_last_outer = outer
+                    if outer % 25 == 0:
+                        log_moreau_precond(
+                            outer, model.moreau_precond_diag_stats())
+                        moreau_precond_diag_last_logged = outer
                 if model.wl_dual == "none":
                     r_split = d
                 else:
@@ -1449,6 +1469,14 @@ class ALMPlace(BasicPlace.BasicPlace):
                 log_collapse_diag(
                     collapse_diag_last_outer, collapse_diag_last_rho,
                     collapse_diag_stats)
+
+            if (moreau_precond_diag_enabled
+                    and moreau_precond_diag_last_outer is not None
+                    and moreau_precond_diag_last_logged !=
+                    moreau_precond_diag_last_outer):
+                log_moreau_precond(
+                    moreau_precond_diag_last_outer,
+                    model.moreau_precond_diag_stats())
 
             model.verify_static_pws_cache()
             if model.p7_log and p7_prev_outer >= 0:

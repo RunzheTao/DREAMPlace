@@ -542,14 +542,47 @@ class PlaceObjALM(nn.Module):
         # stops erasing the degree structure at outer 0.
         # Phase 8: "wa" = WA's own bracket clamp(pws + density_weight*area, 1); rho_bar is NOT in the bracket.
         self.eplace_precond = str(alm.get("eplace_precond", "rho_scaled"))
-        if self.eplace_precond not in ("rho_scaled", "wa_like", "wa"):
+        if self.eplace_precond not in ("rho_scaled", "wa_like", "wa", "moreau"):
             raise ValueError(
-                "alm.eplace_precond must be 'rho_scaled', 'wa_like', or 'wa', "
+                "alm.eplace_precond must be 'rho_scaled', 'wa_like', 'wa', or "
+                "'moreau', "
                 "got %r" % (self.eplace_precond,))
         if self.eplace_precond != "rho_scaled" and self.density_model != "eplace":
             raise ValueError(
                 "alm.eplace_precond=%r requires density_model='eplace'"
                 % (self.eplace_precond,))
+        if self.eplace_precond == "moreau":
+            # w_forward * kappa omits only a global 1/t when
+            # rho_e = w_forward_e * rho_bar.  Per-net rho shaping, including
+            # a tail that changes only selected forward weights, makes that
+            # omission net-dependent and is deliberately unsupported here.
+            if str(alm.get("tail_mode", "off")) != "off":
+                raise ValueError(
+                    "alm.eplace_precond='moreau' requires tail_mode='off': "
+                    "tail changes w_forward without changing rho, so "
+                    "w_forward/rho is not globally constant across nets")
+            if not bool(int(alm.get("per_net_rho", 1))):
+                raise ValueError(
+                    "alm.eplace_precond='moreau' requires per_net_rho=1 "
+                    "so t is globally uniform")
+            if self.rho_net_scale != "off":
+                raise ValueError(
+                    "alm.eplace_precond='moreau' requires "
+                    "rho_net_scale='off' so t is globally uniform")
+            if self.rho_mid_h != 1.0:
+                raise ValueError(
+                    "alm.eplace_precond='moreau' requires rho_mid_h=1.0 "
+                    "so t is globally uniform")
+        _precond_scale_match = alm.get("precond_scale_match", 1)
+        if _precond_scale_match not in (0, 1):
+            raise ValueError(
+                "alm.precond_scale_match must be 0 or 1, got %r" %
+                (_precond_scale_match,))
+        self.precond_scale_match = int(_precond_scale_match)
+        self.moreau_precond_scale = (
+            None if (self.eplace_precond == "moreau"
+                     and self.precond_scale_match) else 1.0)
+        self.last_moreau_n_eff = None
         if self.density_model == "eplace":
             self._validate_eplace_keys(alm, placedb, params)
         self.eplace_mu_iter = 0
@@ -842,6 +875,10 @@ class PlaceObjALM(nn.Module):
                 "alm.moreau_side_k must be an int >= 1 (not bool), got %r"
                 % (_side_k,))
         self.moreau_side_k = int(_side_k)
+        if self.eplace_precond == "moreau" and self.moreau_side_k != 1:
+            raise ValueError(
+                "alm.eplace_precond='moreau' requires moreau_side_k=1; "
+                "spread residuals do not encode the exact active set")
 
         # ----------------------------------------------------------------
         # Phase 4 F1: STWL Moreau (flute_mm)
@@ -968,6 +1005,7 @@ class PlaceObjALM(nn.Module):
                 self, "_eplace_zero_scalar",
                 torch.zeros((), dtype=dtype, device=device))
         self._rebuild_rho_net()
+        self._init_moreau_precond_metadata()
 
         self.moreau_op = moreau_range_wirelength.MoreauRangeWirelength(
             flat_netpin=self.flat_netpin,
@@ -2574,6 +2612,260 @@ class PlaceObjALM(nn.Module):
         raw = tensor.detach().contiguous().cpu().numpy().tobytes()
         return hashlib.sha256(raw).hexdigest()
 
+    def _init_moreau_precond_metadata(self):
+        """Build immutable topology tensors used only by the Moreau arm."""
+        self._moreau_net_of_flat = None
+        self._moreau_node_of_flat = None
+        self._moreau_node_degree_mean = None
+        self._moreau_slot_of_flat = None
+        if self.eplace_precond != "moreau":
+            return
+        counts = (self.netpin_start[1:] - self.netpin_start[:-1]).to(
+            dtype=torch.int64)
+        n_nets = int(counts.numel())
+        net_of_flat = torch.repeat_interleave(
+            torch.arange(n_nets, dtype=torch.int64,
+                         device=self.netpin_start.device), counts)
+        node_of_flat = self.data_collections.pin2node_map[
+            self.flat_netpin.long()].long()
+        slot_of_flat = (torch.arange(
+            int(net_of_flat.numel()), dtype=torch.int64,
+            device=net_of_flat.device) - self.netpin_start[net_of_flat].long())
+        self._moreau_net_of_flat = net_of_flat
+        self._moreau_node_of_flat = node_of_flat
+        self._moreau_slot_of_flat = slot_of_flat
+
+        if not self.collapse_diag:
+            return
+        # Diagnostic definition says each connected net contributes once, even
+        # when a cell owns multiple pins on that net.
+        keys = torch.unique(node_of_flat * n_nets + net_of_flat)
+        unique_nodes = torch.div(keys, n_nets, rounding_mode="floor")
+        unique_nets = keys.remainder(n_nets)
+        dtype = self.net_weights.dtype
+        node_degree_sum = torch.zeros(
+            int(self.placedb.num_nodes), dtype=dtype,
+            device=self.net_weights.device)
+        node_net_count = torch.zeros_like(node_degree_sum)
+        node_degree_sum.scatter_add_(
+            0, unique_nodes, counts[unique_nets].to(dtype=dtype))
+        node_net_count.scatter_add_(
+            0, unique_nodes, torch.ones_like(unique_nodes, dtype=dtype))
+        self._moreau_node_degree_mean = torch.where(
+            node_net_count > 0, node_degree_sum / node_net_count,
+            torch.zeros_like(node_degree_sum))
+
+    @staticmethod
+    @torch.no_grad()
+    def _moreau_kernel_collapsed(coord, lam_axis, flat_netpin, netpin_start,
+                                 net_weights, rho_net, net_mask,
+                                 net_of_flat=None, slot_of_flat=None):
+        """Replay common.h's two collapse exits in the kernel dtype/order."""
+        counts = (netpin_start[1:] - netpin_start[:-1]).to(torch.int64)
+        n_nets = int(counts.numel())
+        if net_of_flat is None:
+            net_of_flat = torch.repeat_interleave(
+                torch.arange(n_nets, dtype=torch.int64,
+                             device=netpin_start.device), counts)
+        else:
+            net_of_flat = net_of_flat.long()
+        if slot_of_flat is None:
+            slot_of_flat = (torch.arange(
+                int(net_of_flat.numel()), dtype=torch.int64,
+                device=net_of_flat.device) - netpin_start[net_of_flat].long())
+        else:
+            slot_of_flat = slot_of_flat.long()
+
+        tau = net_weights / rho_net
+        valid = (net_mask != 0) & (counts >= 2) & (tau != 0)
+        collapsed = torch.zeros(
+            n_nets, dtype=torch.bool, device=coord.device)
+        if not bool(valid.any()):
+            return collapsed
+        max_degree = int(counts[valid].max())
+        slots = torch.arange(
+            max_degree, dtype=torch.int64, device=coord.device)
+        slot_mask = slots.unsqueeze(0) < counts.unsqueeze(1)
+
+        # common.h:219-225.  Subtraction from the first pin is completed
+        # before the lambda/rho shift is added; this is essential in fp32.
+        idx = flat_netpin.long()
+        valid_flat = valid[net_of_flat]
+        active_net = net_of_flat[valid_flat]
+        active_slot = slot_of_flat[valid_flat]
+        active_pin = idx[valid_flat]
+        first_pin = idx[netpin_start[active_net].long()]
+        shift = lam_axis[active_pin] / rho_net[active_net]
+        z_flat = (coord[active_pin] - coord[first_pin]) + shift
+        z = torch.zeros(
+            (n_nets, max_degree), dtype=coord.dtype, device=coord.device)
+        z[active_net, active_slot] = z_flat
+
+        # common.h:104-116.  One vector operation per pin slot preserves the
+        # kernel's left-to-right per-net accumulation rather than delegating
+        # fp32 order to scatter_add/reduction internals.
+        net_sum = torch.zeros(
+            n_nets, dtype=coord.dtype, device=coord.device)
+        for k in range(max_degree):
+            net_sum = net_sum + z[:, k]
+        mean = net_sum / counts.clamp(min=1).to(dtype=coord.dtype)
+        upper_mass = torch.zeros_like(net_sum)
+        for k in range(max_degree):
+            take = valid & slot_mask[:, k]
+            dev = z[:, k] - mean
+            add = take & (dev > 0)
+            upper_mass = torch.where(add, upper_mass + dev, upper_mass)
+        first_exit = valid & (tau >= upper_mass)
+
+        # common.h:124-140.  Tie identities do not affect fill_level values;
+        # stable row sorting plus the same sequential volume scan reproduces
+        # both low and high counts and therefore the second collapse exit.
+        ascending = torch.sort(
+            z.masked_fill(~slot_mask, float("inf")), dim=1,
+            stable=True).values
+        reverse_slot = (counts.unsqueeze(1) - 1 - slots.unsqueeze(0)).clamp(
+            min=0, max=max_degree - 1)
+        descending = -ascending.gather(1, reverse_slot)
+
+        def fill_counts(values):
+            volume = torch.zeros_like(net_sum)
+            k_out = counts.clone()
+            done = first_exit | ~valid
+            for k in range(1, max_degree):
+                eligible = (~done) & (counts > k)
+                gap = values[:, k] - values[:, k - 1]
+                filled = volume + k * gap
+                hit = eligible & (filled >= tau)
+                k_out = torch.where(hit, torch.full_like(k_out, k), k_out)
+                volume = torch.where(eligible & ~hit, filled, volume)
+                done = done | hit
+            return k_out
+
+        k_lo = fill_counts(ascending)
+        k_hi = fill_counts(descending)
+        second_exit = valid & ~first_exit & ((k_lo + k_hi) > counts)
+        return first_exit | second_exit
+
+    @staticmethod
+    @torch.no_grad()
+    def moreau_pin_kappa(pin_pos, d, lam, flat_netpin, netpin_start,
+                         net_weights, rho_net, net_mask,
+                         net_of_flat=None, slot_of_flat=None):
+        """Return dimensionless Moreau pin curvature for each axis."""
+        pin_pos = pin_pos.detach()
+        d = d.detach()
+        lam = lam.detach()
+        counts = (netpin_start[1:] - netpin_start[:-1]).to(
+            dtype=torch.int64)
+        n_nets = int(counts.numel())
+        if net_of_flat is None:
+            net_of_flat = torch.repeat_interleave(
+                torch.arange(n_nets, dtype=torch.int64,
+                             device=netpin_start.device), counts)
+        else:
+            net_of_flat = net_of_flat.long()
+        idx = flat_netpin.long()
+        num_pins = int(pin_pos.numel() // 2)
+        tau = net_weights / rho_net
+        valid = (net_mask != 0) & (counts >= 2) & (tau != 0)
+        count_flat = counts[net_of_flat].to(dtype=pin_pos.dtype)
+        valid_flat = valid[net_of_flat]
+        result = []
+
+        for off in (0, num_pins):
+            collapsed = PlaceObjALM._moreau_kernel_collapsed(
+                pin_pos[off:off + num_pins], lam[off:off + num_pins],
+                flat_netpin, netpin_start, net_weights, rho_net, net_mask,
+                net_of_flat, slot_of_flat)
+
+            d_flat = d[off:off + num_pins][idx]
+            positive_count = torch.zeros(
+                n_nets, dtype=torch.int64, device=pin_pos.device)
+            negative_count = torch.zeros_like(positive_count)
+            positive_count.scatter_add_(
+                0, net_of_flat, (d_flat > 0).to(dtype=torch.int64))
+            negative_count.scatter_add_(
+                0, net_of_flat, (d_flat < 0).to(dtype=torch.int64))
+            side_count = torch.where(
+                d_flat > 0, positive_count[net_of_flat],
+                torch.where(d_flat < 0, negative_count[net_of_flat],
+                            torch.ones_like(net_of_flat)))
+            side_kappa = torch.where(
+                d_flat != 0,
+                1.0 - 1.0 / side_count.clamp(min=1).to(pin_pos.dtype),
+                torch.zeros_like(d_flat))
+            collapsed_kappa = 1.0 - 1.0 / count_flat
+            kappa_flat = torch.where(
+                collapsed[net_of_flat], collapsed_kappa, side_kappa)
+            kappa_flat = torch.where(
+                valid_flat, kappa_flat, torch.zeros_like(kappa_flat))
+            pin_kappa = torch.zeros(
+                num_pins, dtype=pin_pos.dtype, device=pin_pos.device)
+            pin_kappa.scatter_add_(0, idx, kappa_flat)
+            result.append(pin_kappa)
+        return tuple(result)
+
+    @torch.no_grad()
+    def moreau_precond_n_eff(self, pin_pos, d, forward_net_weights):
+        """Accumulate pin curvature per axis, then direction-average per node.
+
+        The result is the one-scalar-per-node
+        0.5 * (n_eff_x + n_eff_y) approximation shared by both x and y;
+        it is not an exact coordinate/cell Hessian diagonal.
+        """
+        kappa_x, kappa_y = self.moreau_pin_kappa(
+            pin_pos, d, self.lam, self.flat_netpin, self.netpin_start,
+            forward_net_weights, self.rho_net, self.net_mask,
+            self._moreau_net_of_flat, self._moreau_slot_of_flat)
+        idx = self.flat_netpin.long()
+        weighted_net = forward_net_weights[self._moreau_net_of_flat]
+        num_nodes = int(self.placedb.num_nodes)
+        n_eff_axis = []
+        for kappa in (kappa_x, kappa_y):
+            node_diag = torch.zeros(
+                num_nodes, dtype=pin_pos.dtype, device=pin_pos.device)
+            node_diag.scatter_add_(
+                0, self._moreau_node_of_flat,
+                kappa[idx] * weighted_net)
+            n_eff_axis.append(node_diag)
+        return 0.5 * (n_eff_axis[0] + n_eff_axis[1])
+
+    @torch.no_grad()
+    def moreau_precond_diag_stats(self):
+        """Summarize the raw, unscaled n_eff/n_pins shape diagnostic."""
+        if self.last_moreau_n_eff is None:
+            raise RuntimeError("Moreau preconditioner has not been applied")
+        n_mov = int(self.placedb.num_movable_nodes)
+        n_pins = self._cached_pws_net_weights[:n_mov]
+        n_eff = self.last_moreau_n_eff[:n_mov]
+        selected = n_pins > 0
+        ratio = (n_eff[selected] / n_pins[selected]).to(dtype=torch.float64)
+        if ratio.numel() == 0:
+            quantiles = (0.0, 0.0, 0.0)
+            corr = float("nan")
+        else:
+            qs = torch.quantile(
+                ratio,
+                torch.tensor([0.1, 0.5, 0.9], dtype=torch.float64,
+                             device=ratio.device))
+            quantiles = (float(qs[0]), float(qs[1]), float(qs[2]))
+            degree = self._moreau_node_degree_mean[:n_mov][selected].to(
+                dtype=torch.float64)
+            ratio_centered = ratio - ratio.mean()
+            degree_centered = degree - degree.mean()
+            denom = torch.sqrt(
+                (ratio_centered * ratio_centered).sum() *
+                (degree_centered * degree_centered).sum())
+            corr = (float("nan") if float(denom) == 0.0 else
+                    float((ratio_centered * degree_centered).sum() / denom))
+        return {
+            "ratio_p10": quantiles[0],
+            "ratio_p50": quantiles[1],
+            "ratio_p90": quantiles[2],
+            "corr_deg": corr,
+            "scale": float(self.moreau_precond_scale),
+        }
+
     def _init_static_pws_cache(self):
         """Cache PWS(net_weights) and pin its immutable-source contract.
 
@@ -2628,7 +2920,36 @@ class PlaceObjALM(nn.Module):
             "ALM static PWS verified checks=%d net_weights_sha256=%s version=%d" %
             (self._pws_cache_checks, digest, int(self.net_weights._version)))
 
-    def precondition_vector(self):
+    def precondition_vector(self, pin_pos=None, d=None,
+                            forward_net_weights=None):
+        if self.density_model == "eplace" and self.eplace_precond == "moreau":
+            if pin_pos is None or d is None or forward_net_weights is None:
+                raise RuntimeError(
+                    "Moreau preconditioning requires current pin_pos, residual "
+                    "d, and forward net weights")
+            n_eff = self.moreau_precond_n_eff(
+                pin_pos, d, forward_net_weights)
+            object.__setattr__(self, "last_moreau_n_eff", n_eff.detach())
+            if self.moreau_precond_scale is None:
+                n_mov = int(self.placedb.num_movable_nodes)
+                n_pins = self._cached_pws_net_weights[:n_mov]
+                # Match scales on one identical movable-node support:
+                # n_pins > 0 AND direction-averaged n_eff > 0.  The ratio is
+                # mean(n_pins[S]) / mean(n_eff[S]); the two means must never
+                # use independently filtered supports.
+                selected = (n_pins > 0) & (n_eff[:n_mov] > 0)
+                if bool(selected.any()):
+                    self.moreau_precond_scale = float(
+                        n_pins[selected].mean() /
+                        n_eff[:n_mov][selected].mean())
+                else:
+                    # An empty shared support is legal (for example, only
+                    # non-collapsed two-pin nets) and has scale 1 by contract.
+                    self.moreau_precond_scale = 1.0
+            precond = (
+                float(self.moreau_precond_scale) * n_eff +
+                self.density_weight * self.data_collections.node_areas)
+            return precond.clamp(min=1.0)
         if self.density_model == "eplace" and self.eplace_precond == "wa":
             # Phase 8: WA's own bracket clamp(pws_op(net_weights) + density_weight*area, 1).
             # Uses net_weights regardless of per_net_rho (WA PlaceObj.py always passes
@@ -2698,11 +3019,15 @@ class PlaceObjALM(nn.Module):
             self._refresh_tail_weights()
 
         # Phase 4 F1: zero range-Moreau for STWL nets; add edge Moreau
+        forward_net_weights = self.moreau_op.net_weights
         if self.stwl_mode != "off" and self.stwl_op is not None and self.stwl_op.has_edges():
             saved_w = self.moreau_op.net_weights
-            self.moreau_op.net_weights = self._stwl_apply_weight_mask(saved_w)
-            wl, d = self.moreau_op(pin_pos, self.lam, self.rho_net)
-            self.moreau_op.net_weights = saved_w
+            forward_net_weights = self._stwl_apply_weight_mask(saved_w)
+            self.moreau_op.net_weights = forward_net_weights
+            try:
+                wl, d = self.moreau_op(pin_pos, self.lam, self.rho_net)
+            finally:
+                self.moreau_op.net_weights = saved_w
             wl = self._apply_stwl_moreau(pin_pos, self.lam, wl)
         else:
             wl, d = self.moreau_op(pin_pos, self.lam, self.rho_net)
@@ -2722,7 +3047,12 @@ class PlaceObjALM(nn.Module):
             obj = wl_total + self.density_weight.reshape(()) * energy
             if obj.requires_grad:
                 obj.backward()
-            precond = self.precondition_vector()
+            if self.eplace_precond == "moreau":
+                precond = self.precondition_vector(
+                    pin_pos=pin_pos, d=d,
+                    forward_net_weights=forward_net_weights)
+            else:
+                precond = self.precondition_vector()
             object.__setattr__(self, "last_precond", precond.detach())
             n = self.placedb.num_nodes
             if pos.grad is not None:

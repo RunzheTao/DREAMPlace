@@ -371,6 +371,7 @@
             "rho_net_scale": "off",
             "rho_net_scale_clip": [0.2, 5.0],
             "eplace_precond": "rho_scaled",
+            "precond_scale_match": 1,
             "den_law": "eplace",
             "collapse_diag": 0
     }
