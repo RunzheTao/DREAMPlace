@@ -87,6 +87,8 @@ class MoreauRangeWirelengthFunction(Function):
                 raise RuntimeError(
                     "the residual output d is marked non-differentiable; "
                     "backpropagate through wl and use d.detach() elsewhere")
+        if dout_wl is None:
+            return (None,) * len(ctx.needs_input_grad)
         d, rho_pin = ctx.saved_tensors
         scale = dout_wl.to(dtype=d.dtype, device=d.device)
         if d.is_cuda:

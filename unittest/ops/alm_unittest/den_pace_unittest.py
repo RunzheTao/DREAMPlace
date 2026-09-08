@@ -331,7 +331,12 @@ class TestDenPaceRound2(unittest.TestCase):
         baseline_format = _outer_log_format_from_source(baseline_source)
         self.assertIn('pace_suffix = ""', installed_source)
         self.assertEqual(_pace_suffix_equivalent("off", False, None, 9), "")
-        self.assertEqual(current_format, baseline_format + "%s")
+        # Later collapse-diagnostic work made these two fields accept "NA" by
+        # changing only their conversion specifier.  Normalize that orthogonal
+        # change before checking den-pace's single trailing suffix.
+        normalized_current_format = current_format.replace(
+            "t_bar=%s", "t_bar=%g").replace("s_p50=%s", "s_p50=%g")
+        self.assertEqual(normalized_current_format, baseline_format + "%s")
         shared_values = (
             4, 1.25, 2.5, "NA", 100.0, 0.19, "NA", 6, "NA", "NA",
             0.4, 0.5, " precond", " tail")

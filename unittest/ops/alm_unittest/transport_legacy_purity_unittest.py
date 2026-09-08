@@ -42,9 +42,11 @@ def _build_real_model(overrides):
     cwd = os.getcwd()
     os.chdir(root)
     try:
-        # PlaceDB uses np.string_, removed in NumPy 2; the project's standard
-        # launcher imports this shim first and so must we.
-        import numpy2_compat  # noqa: F401
+        # PlaceDB uses np.string_, removed in NumPy 2.  Keep this compatibility
+        # local to the slow-test process; this checkout has no numpy2_compat
+        # module to import.
+        if not hasattr(np, "string_"):
+            np.string_ = np.bytes_
         import dreamplace.Params as Params
         import dreamplace.PlaceDB as PlaceDB
         import dreamplace.BasicPlace as BasicPlace
