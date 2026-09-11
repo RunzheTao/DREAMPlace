@@ -289,6 +289,59 @@ def choose_finisher_exit(model, pos, optimizer, phase1_snapshot, finish_best):
     return rho, hpwl, overflow, 1
 
 
+def format_finisher_summary(outers_phase1, outers_phase2, hpwl, overflow_v,
+                            rollback, r1_enter, r1_exit, reason):
+    """One-line experiment summary. No solver state."""
+    return (
+        "ALM wl-dual finisher summary o1=%d o2=%d gp_hpwl=%g overflow=%g "
+        "rollback=%d r1_enter=%g r1_exit=%g reason=%s" %
+        (int(outers_phase1), int(outers_phase2), float(hpwl),
+         float(overflow_v), int(rollback), float(r1_enter),
+         float(r1_exit), reason))
+
+
+def finisher_exit_metric(iteration, hpwl, overflow_v, max_den=None):
+    """Metric that describes the placement actually returned after Phase 2."""
+    cur = EvalMetrics.EvalMetrics(iteration)
+    cur.hpwl = torch.tensor(float(hpwl))
+    cur.overflow = torch.tensor([float(overflow_v)])
+    if max_den is None:
+        return cur
+    if torch.is_tensor(max_den):
+        cur.max_density = max_den.detach().cpu()
+    else:
+        cur.max_density = torch.tensor([float(max_den)])
+    return cur
+
+
+def apply_finisher_exit(model, pos, optimizer, phase1_snapshot, finish_best,
+                        all_metrics, iteration, reason, force_rollback,
+                        finish_used, enter_outer, r1_enter, max_den):
+    """Write back best/Phase-1, append a matching metric, log the summary."""
+    if force_rollback:
+        rho, hpwl, overflow = rollback_to_phase1_snapshot(
+            model, pos, optimizer, phase1_snapshot)
+        rollback = 1
+        r1_exit = float(phase1_snapshot.get("r1_max", float("nan")))
+    else:
+        rho, hpwl, overflow, rollback = choose_finisher_exit(
+            model, pos, optimizer, phase1_snapshot, finish_best)
+        if rollback:
+            reason = reason + "+abort_worse"
+            r1_exit = float(phase1_snapshot.get("r1_max", float("nan")))
+        elif finish_best is not None:
+            r1_exit = float(finish_best.get("r1_max", r1_enter))
+        else:
+            r1_exit = float(r1_enter)
+    all_metrics.append(finisher_exit_metric(
+        iteration, hpwl, overflow, max_den))
+    outers_phase1 = 0 if int(enter_outer) < 0 else int(enter_outer) + 1
+    logging.info(format_finisher_summary(
+        outers_phase1, finish_used, hpwl, overflow, rollback,
+        r1_enter, r1_exit, reason))
+    return rho, hpwl, overflow, rollback, reason
+
+
 def tail_log_suffix(model, overflow_v):
     """S0/S1: fields the WA/LSE tail arm appends to the ALM outer line.
 
@@ -828,6 +881,8 @@ class ALMPlace(BasicPlace.BasicPlace):
             finish_best = None
             finish_rollback = 0
             r1_enter = float("nan")
+            enter_outer = -1
+            outer_wall0 = None
 
             if model.stop_rule == "wa":
                 prev_hpwl = float("inf")
@@ -859,6 +914,8 @@ class ALMPlace(BasicPlace.BasicPlace):
             moreau_precond_diag_last_outer = None
             moreau_precond_diag_last_logged = None
             for outer in range(outer_rounds):
+                if wl_dual_finisher_on(model):
+                    outer_wall0 = time.time()
                 if model.p7_log:
                     if p7_prev_outer >= 0:
                         log_p7_outer(
@@ -1096,16 +1153,23 @@ class ALMPlace(BasicPlace.BasicPlace):
                             lam_norm_log = 0.0
                         else:
                             lam_norm_log = float(model.lam.norm())
+                        if collapse_stats is not None:
+                            cfrac_log = "%g" % float(
+                                collapse_stats["collapse_frac"])
+                        else:
+                            cfrac_log = "NA"
+                        gp_s = (time.time() - outer_wall0
+                                if outer_wall0 is not None else float("nan"))
                         logging.info(
                             "ALM wl-dual outer=%d phase=%d wl_dual=%s HPWL=%g "
-                            "overflow=%g r1_max=%g r1_rms=%g t_bar=%s rho=%g "
-                            "density_weight=%g inner_used=%d lam_norm=%g "
-                            "rollback=%d" %
+                            "overflow=%g r1_max=%g r1_rms=%g collapse_frac=%s "
+                            "t_bar=%s rho=%g density_weight=%g inner_used=%d "
+                            "lam_norm=%g gp_s=%.4f rollback=%d" %
                             (outer, int(getattr(model, "wl_dual_phase", 1)),
                              model.wl_dual, hpwl, overflow_v,
-                             r1_max_log, r1_rms_log, t_bar_log, rho,
-                             float(model.density_weight), inner_used,
-                             lam_norm_log, finish_rollback))
+                             r1_max_log, r1_rms_log, cfrac_log, t_bar_log,
+                             rho, float(model.density_weight), inner_used,
+                             lam_norm_log, gp_s, finish_rollback))
                     if getattr(model, "tsrf", None) is not None:
                         logging.info(tsrf.format_log(
                             model.tsrf, outer, overflow_v, "%g"))
@@ -1604,6 +1668,7 @@ class ALMPlace(BasicPlace.BasicPlace):
                         phase1_snapshot = capture_placement_snapshot(
                             model, pos, optimizer, rho, hpwl, overflow_v)
                         r1_enter = float(phase1_snapshot["r1_max"])
+                        enter_outer = outer
                         model.enter_wl_dual_finisher()
                         finish_used = 0
                         finish_plateau = 0
@@ -1643,28 +1708,23 @@ class ALMPlace(BasicPlace.BasicPlace):
                         logging.info("ALM stop: %s residuals=%s" % (exit_reason, residuals))
                         break
                 if in_wl_dual_finisher(model) and phase1_snapshot is not None:
-                    finish_used += 1
                     r1_max_now, r1_rms_now = PlaceObjALM.last_d_r1_stats(
                         getattr(model, "last_d", None))
-                    if overflow_v <= float(params.stop_overflow):
-                        if (finish_best is None
-                                or hpwl < float(finish_best["hpwl"])):
-                            finish_best = capture_placement_snapshot(
-                                model, pos, optimizer, rho, hpwl,
-                                overflow_v)
-                    if finish_prev_hpwl is None:
-                        finish_prev_hpwl = hpwl
-                    elif hpwl >= finish_prev_hpwl:
-                        finish_plateau += 1
-                    else:
-                        finish_plateau = 0
-                    finish_prev_hpwl = hpwl
-                    action, reason = PlaceObjALM.finisher_stop_decision(
-                        overflow_v, float(params.stop_overflow),
-                        float(model.finish_ov_eps),
-                        finish_plateau, int(model.finish_hpwl_plateau),
-                        r1_max_now, r1_enter, float(model.finish_r1_tol),
-                        finish_used, int(model.finish_outers))
+                    best_hpwl = (None if finish_best is None
+                                 else float(finish_best["hpwl"]))
+                    (action, reason, finish_used, finish_plateau,
+                     finish_prev_hpwl, _best_hpwl, is_best) = (
+                        PlaceObjALM.finisher_loop_step(
+                            overflow_v, float(params.stop_overflow),
+                            float(model.finish_ov_eps),
+                            hpwl, finish_prev_hpwl, finish_plateau,
+                            int(model.finish_hpwl_plateau),
+                            r1_max_now, r1_enter, float(model.finish_r1_tol),
+                            finish_used, int(model.finish_outers),
+                            best_hpwl))
+                    if is_best:
+                        finish_best = capture_placement_snapshot(
+                            model, pos, optimizer, rho, hpwl, overflow_v)
                     logging.info(
                         "ALM wl-dual finisher step outer=%d used=%d/%d "
                         "HPWL=%g overflow=%g r1_max=%g r1_rms=%g "
@@ -1672,24 +1732,13 @@ class ALMPlace(BasicPlace.BasicPlace):
                         (outer, finish_used, int(model.finish_outers),
                          hpwl, overflow_v, r1_max_now, r1_rms_now,
                          r1_enter, finish_plateau, action, reason or "NA"))
-                    if action == "rollback":
-                        rho, hpwl, overflow_v = rollback_to_phase1_snapshot(
-                            model, pos, optimizer, phase1_snapshot)
-                        finish_rollback = 1
-                        exit_reason = reason
-                        logging.info(
-                            "ALM wl-dual finisher rollback outer=%d "
-                            "reason=%s HPWL=%g overflow=%g" %
-                            (outer, reason, hpwl, overflow_v))
-                        break
-                    if action == "stop":
-                        rho, hpwl, overflow_v, finish_rollback = (
-                            choose_finisher_exit(
+                    if action in ("rollback", "stop"):
+                        rho, hpwl, overflow_v, finish_rollback, exit_reason = (
+                            apply_finisher_exit(
                                 model, pos, optimizer, phase1_snapshot,
-                                finish_best))
-                        exit_reason = reason
-                        if finish_rollback:
-                            exit_reason = reason + "+abort_worse"
+                                finish_best, all_metrics, iteration, reason,
+                                action == "rollback", finish_used,
+                                enter_outer, r1_enter, max_den))
                         logging.info(
                             "ALM wl-dual finisher stop outer=%d reason=%s "
                             "rollback=%d HPWL=%g overflow=%g" %
@@ -1701,16 +1750,12 @@ class ALMPlace(BasicPlace.BasicPlace):
 
             if (in_wl_dual_finisher(model) and phase1_snapshot is not None
                     and exit_reason == "budget"):
-                rho, hpwl, overflow_v, finish_rollback = choose_finisher_exit(
-                    model, pos, optimizer, phase1_snapshot, finish_best)
-                if finish_rollback:
-                    exit_reason = "finish_outer_budget+abort_worse"
-                else:
-                    exit_reason = "finish_outer_budget"
-                logging.info(
-                    "ALM wl-dual finisher stop outer=end reason=%s "
-                    "rollback=%d HPWL=%g overflow=%g" %
-                    (exit_reason, finish_rollback, hpwl, overflow_v))
+                rho, hpwl, overflow_v, finish_rollback, exit_reason = (
+                    apply_finisher_exit(
+                        model, pos, optimizer, phase1_snapshot, finish_best,
+                        all_metrics, iteration, "finish_outer_budget",
+                        False, finish_used, enter_outer, r1_enter,
+                        max_den if "max_den" in locals() else None))
 
             if (collapse_diag_enabled
                     and collapse_diag_last_outer is not None

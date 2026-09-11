@@ -446,6 +446,95 @@ class TestWlDualFinisherEnterRollback(unittest.TestCase):
         self.assertTrue(torch.allclose(pos.data, torch.tensor([1.0, 1.0])))
 
 
+class TestWlDualFinisherLoop(unittest.TestCase):
+    def test_loop_improves_then_plateaus(self):
+        used = 0
+        plateau = 0
+        prev = 100.0
+        best = None
+        actions = []
+        for hpwl in (99.0, 98.0, 98.0, 98.0, 98.0):
+            action, reason, used, plateau, prev, best, is_best = (
+                pom.finisher_loop_step(
+                    0.06, 0.07, 0.005, hpwl, prev, plateau, 3,
+                    0.8, 1.0, 0.3, used, 30, best))
+            actions.append((action, reason, is_best, plateau, used))
+        self.assertEqual(actions[0][:2], ("continue", ""))
+        self.assertTrue(actions[0][2])
+        self.assertEqual(actions[1][:2], ("continue", ""))
+        self.assertEqual(actions[-1][:2], ("stop", "finish_hpwl_plateau"))
+        self.assertEqual(actions[-1][3], 3)
+        self.assertAlmostEqual(best, 98.0)
+
+    def test_loop_overflow_aborts(self):
+        action, reason, used, plateau, prev, best, is_best = (
+            pom.finisher_loop_step(
+                0.08, 0.07, 0.005, 99.0, 100.0, 0, 3,
+                0.8, 1.0, 0.3, 0, 30, 100.0))
+        self.assertEqual((action, reason), ("rollback", "overflow_abort"))
+        self.assertFalse(is_best)
+        self.assertEqual(used, 1)
+
+    def test_loop_r1_success(self):
+        action, reason, used, plateau, prev, best, is_best = (
+            pom.finisher_loop_step(
+                0.06, 0.07, 0.005, 99.0, 100.0, 0, 3,
+                0.2, 1.0, 0.3, 2, 30, 100.0))
+        self.assertEqual((action, reason), ("stop", "finish_r1"))
+        self.assertTrue(is_best)
+
+    def test_summary_line(self):
+        import ALMPlace as ap
+        line = ap.format_finisher_summary(
+            532, 12, 6.1e7, 0.069, 0, 1.2, 0.3, "finish_r1")
+        self.assertIn("o1=532", line)
+        self.assertIn("o2=12", line)
+        self.assertIn("rollback=0", line)
+        self.assertIn("reason=finish_r1", line)
+
+    def test_exit_metric_matches_restored_hpwl(self):
+        import ALMPlace as ap
+        metric = ap.finisher_exit_metric(10, 1.23e7, 0.07, 1.1)
+        self.assertAlmostEqual(float(metric.hpwl), 1.23e7)
+        self.assertAlmostEqual(float(metric.overflow[0]), 0.07)
+        self.assertAlmostEqual(float(metric.max_density[0]), 1.1)
+
+    def test_apply_exit_appends_phase1_metric_on_abort(self):
+        import ALMPlace as ap
+        model = _FinisherModel()
+        pos = torch.nn.Parameter(torch.tensor([9.0, 9.0]))
+        phase1 = {
+            "pos": torch.tensor([1.0, 1.0]),
+            "lam": torch.zeros(4),
+            "rho": 0.1,
+            "rho_bar": torch.tensor([0.1]),
+            "density_weight": torch.tensor([1.5]),
+            "eplace_prev_hpwl": 10.0,
+            "eplace_mu_iter": 1,
+            "wl_dual": "none",
+            "wl_dual_phase": 1,
+            "rho_held": False,
+            "mu_held": False,
+            "hpwl": 100.0,
+            "overflow": 0.069,
+            "r1_max": 1.5,
+            "momentum": None,
+            "lr": None,
+        }
+        metrics = []
+        rho, hpwl, ov, rollback, reason = ap.apply_finisher_exit(
+            model, pos, None, phase1, None, metrics, 7,
+            "overflow_abort", True, 4, 531, 1.5, 1.2)
+        self.assertEqual(rollback, 1)
+        self.assertEqual(reason, "overflow_abort")
+        self.assertEqual(len(metrics), 1)
+        self.assertAlmostEqual(float(metrics[-1].hpwl), 100.0)
+        self.assertAlmostEqual(hpwl, 100.0)
+        self.assertTrue(torch.allclose(pos.data, torch.tensor([1.0, 1.0])))
+        self.assertEqual(model.wl_dual, "none")
+
+
 if __name__ == "__main__":
     unittest.main()
+
 

@@ -211,6 +211,39 @@ def finisher_stop_decision(overflow, stop_overflow, ov_eps,
     return "continue", ""
 
 
+def finisher_loop_step(overflow, stop_overflow, ov_eps,
+                       hpwl, prev_hpwl, plateau, plateau_k,
+                       r1_max, r1_enter, r1_tol,
+                       finish_used, finish_outers,
+                       best_hpwl):
+    """One Phase-2 bookkeeping step. Does not write solver state.
+
+    Returns (action, reason, finish_used, plateau, prev_hpwl, best_hpwl,
+    is_best).  is_best is True when this outer is overflow-legal and has
+    the smallest HPWL seen in Phase 2 so far.
+    """
+    finish_used = int(finish_used) + 1
+    hpwl_f = float(hpwl)
+    is_best = False
+    if float(overflow) <= float(stop_overflow):
+        if best_hpwl is None or hpwl_f < float(best_hpwl):
+            best_hpwl = hpwl_f
+            is_best = True
+    if prev_hpwl is None:
+        new_plateau = 0
+    elif hpwl_f >= float(prev_hpwl):
+        new_plateau = int(plateau) + 1
+    else:
+        new_plateau = 0
+    action, reason = finisher_stop_decision(
+        overflow, stop_overflow, ov_eps,
+        new_plateau, plateau_k,
+        r1_max, r1_enter, r1_tol,
+        finish_used, finish_outers)
+    return (action, reason, finish_used, new_plateau, hpwl_f, best_hpwl,
+            is_best)
+
+
 def should_enter_wl_dual_finisher(model, semantic_ok):
     """True only at the first overflow gate of a dual-free Phase 1."""
     if not semantic_ok:
