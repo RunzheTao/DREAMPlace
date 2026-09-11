@@ -167,6 +167,128 @@ def in_tail_phase2(model):
     return two_phase_on(model) and int(getattr(model, "tail_phase", 1)) == 2
 
 
+def wl_dual_finisher_on(model):
+    """Opt-in overflow-gate dual finisher. Default 'off'."""
+    return getattr(model, "wl_dual_finisher", "off") == "on"
+
+
+def in_wl_dual_finisher(model):
+    """True after enter_wl_dual_finisher, only when the switch is on."""
+    return (wl_dual_finisher_on(model)
+            and int(getattr(model, "wl_dual_phase", 1)) == 2)
+
+
+def _clone_tree(val):
+    if val is None:
+        return None
+    if torch.is_tensor(val):
+        return val.detach().clone()
+    if isinstance(val, list):
+        return [_clone_tree(x) for x in val]
+    if isinstance(val, tuple):
+        return tuple(_clone_tree(x) for x in val)
+    if isinstance(val, dict):
+        return {k: _clone_tree(v) for k, v in val.items()}
+    return val
+
+
+def capture_placement_snapshot(model, pos, optimizer, rho, hpwl, overflow_v):
+    """Clone the placement and ALM state needed to restore a finisher point."""
+    r1_max, r1_rms = PlaceObjALM.last_d_r1_stats(getattr(model, "last_d", None))
+    snap = {
+        "pos": pos.data.detach().clone(),
+        "lam": None if getattr(model, "lam", None) is None
+               else model.lam.detach().clone(),
+        "rho": float(rho),
+        "rho_bar": _clone_tree(getattr(model, "rho_bar", None)),
+        "density_weight": _clone_tree(getattr(model, "density_weight", None)),
+        "eplace_prev_hpwl": getattr(model, "eplace_prev_hpwl", None),
+        "eplace_mu_iter": getattr(model, "eplace_mu_iter", 0),
+        "wl_dual": getattr(model, "wl_dual", "none"),
+        "wl_dual_phase": int(getattr(model, "wl_dual_phase", 1)),
+        "rho_held": bool(getattr(model, "rho_held", False)),
+        "mu_held": bool(getattr(model, "mu_held", False)),
+        "hpwl": float(hpwl),
+        "overflow": float(overflow_v),
+        "r1_max": r1_max,
+        "r1_rms": r1_rms,
+        "momentum": None,
+        "lr": None,
+    }
+    if optimizer is not None:
+        group = optimizer.param_groups[0]
+        snap["momentum"] = {
+            k: _clone_tree(group.get(k, [])) for k in NESTEROV_MOMENTUM_KEYS
+        }
+        snap["momentum"]["v_kp1"] = _clone_tree(group.get("v_kp1", [None]))
+        snap["lr"] = float(group.get("lr", 0.0))
+    return snap
+
+
+def apply_placement_snapshot(model, pos, optimizer, snapshot,
+                             restore_phase1=False):
+    """Write a snapshot back onto pos / model / optimizer."""
+    pos.data.copy_(snapshot["pos"])
+    if (snapshot.get("lam") is not None
+            and getattr(model, "lam", None) is not None):
+        model.lam = snapshot["lam"].clone()
+    if restore_phase1:
+        model.wl_dual = "none"
+        model.wl_dual_phase = 1
+        model.rho_held = False
+        model.mu_held = False
+    else:
+        model.wl_dual = snapshot.get("wl_dual", model.wl_dual)
+        model.wl_dual_phase = int(snapshot.get("wl_dual_phase", 2))
+        model.rho_held = bool(snapshot.get("rho_held", True))
+        model.mu_held = bool(snapshot.get("mu_held", True))
+    held = bool(getattr(model, "rho_held", False))
+    model.rho_held = False
+    if snapshot.get("rho_bar") is not None and hasattr(model, "set_rho_bar"):
+        model.set_rho_bar(snapshot["rho_bar"])
+    elif snapshot.get("rho_bar") is not None:
+        model.rho_bar = _clone_tree(snapshot["rho_bar"])
+    model.rho_held = False if restore_phase1 else held
+    if (snapshot.get("density_weight") is not None
+            and getattr(model, "density_weight", None) is not None):
+        if torch.is_tensor(model.density_weight):
+            model.density_weight.copy_(snapshot["density_weight"])
+        else:
+            model.density_weight = snapshot["density_weight"]
+    if hasattr(model, "eplace_prev_hpwl"):
+        model.eplace_prev_hpwl = snapshot.get("eplace_prev_hpwl")
+    if hasattr(model, "eplace_mu_iter"):
+        model.eplace_mu_iter = snapshot.get("eplace_mu_iter", 0)
+    if optimizer is not None and snapshot.get("momentum") is not None:
+        group = optimizer.param_groups[0]
+        for key, value in snapshot["momentum"].items():
+            group[key] = _clone_tree(value)
+        if snapshot.get("lr") is not None:
+            group["lr"] = snapshot["lr"]
+    return (float(snapshot["rho"]), float(snapshot["hpwl"]),
+            float(snapshot["overflow"]))
+
+
+def rollback_to_phase1_snapshot(model, pos, optimizer, snapshot):
+    """Restore the overflow-gate snapshot and dual-free mode."""
+    return apply_placement_snapshot(
+        model, pos, optimizer, snapshot, restore_phase1=True)
+
+
+def choose_finisher_exit(model, pos, optimizer, phase1_snapshot, finish_best):
+    """Keep the best legal finisher point, or roll back to Phase 1."""
+    abort = getattr(model, "finish_abort_if_worse", "on") == "on"
+    phase1_hpwl = float(phase1_snapshot["hpwl"])
+    if finish_best is not None and (
+            (not abort) or float(finish_best["hpwl"]) < phase1_hpwl):
+        rho, hpwl, overflow = apply_placement_snapshot(
+            model, pos, optimizer, finish_best, restore_phase1=False)
+        return rho, hpwl, overflow, 0
+    rho, hpwl, overflow = rollback_to_phase1_snapshot(
+        model, pos, optimizer, phase1_snapshot)
+    return rho, hpwl, overflow, 1
+
+
 def tail_log_suffix(model, overflow_v):
     """S0/S1: fields the WA/LSE tail arm appends to the ALM outer line.
 
@@ -201,6 +323,8 @@ def tail_log_suffix(model, overflow_v):
 def update_eplace_density_weight_for_outer(model, hpwl, overflow_v, outer,
                                             overflow_list):
     """Apply this outer's eplace density-weight step and return pace state."""
+    if getattr(model, "mu_held", False):
+        return False, None
     pace_hold = False
     pace_r = None
     if getattr(model, "den_pace_rule", "off") == "hold":
@@ -697,6 +821,13 @@ class ALMPlace(BasicPlace.BasicPlace):
             phase2_stop_armed = False
             tail_force_mid_done = False
             tail_force_mid_outer = 10 if outer_rounds > 10 else outer_rounds // 2
+            phase1_snapshot = None
+            finish_used = 0
+            finish_plateau = 0
+            finish_prev_hpwl = None
+            finish_best = None
+            finish_rollback = 0
+            r1_enter = float("nan")
 
             if model.stop_rule == "wa":
                 prev_hpwl = float("inf")
@@ -765,6 +896,8 @@ class ALMPlace(BasicPlace.BasicPlace):
 
                 eps_used = float(eps)
                 inner_steps_k = resolve_inner_steps(alm, outer, inner_steps)
+                if in_wl_dual_finisher(model):
+                    inner_steps_k = max(1, int(model.finish_inner))
                 object.__setattr__(model, "_current_outer", outer)
                 if getattr(model, 'mu_update_cap_per_outer', 0) > 0:
                     model.eplace_mu_iter = 0
@@ -957,6 +1090,22 @@ class ALMPlace(BasicPlace.BasicPlace):
                          precond_suffix,
                          tail_log_suffix(model, overflow_v),
                          pace_suffix))
+                    if wl_dual_finisher_on(model):
+                        r1_max_log, r1_rms_log = PlaceObjALM.last_d_r1_stats(d)
+                        if model.wl_dual == "none":
+                            lam_norm_log = 0.0
+                        else:
+                            lam_norm_log = float(model.lam.norm())
+                        logging.info(
+                            "ALM wl-dual outer=%d phase=%d wl_dual=%s HPWL=%g "
+                            "overflow=%g r1_max=%g r1_rms=%g t_bar=%s rho=%g "
+                            "density_weight=%g inner_used=%d lam_norm=%g "
+                            "rollback=%d" %
+                            (outer, int(getattr(model, "wl_dual_phase", 1)),
+                             model.wl_dual, hpwl, overflow_v,
+                             r1_max_log, r1_rms_log, t_bar_log, rho,
+                             float(model.density_weight), inner_used,
+                             lam_norm_log, finish_rollback))
                     if getattr(model, "tsrf", None) is not None:
                         logging.info(tsrf.format_log(
                             model.tsrf, outer, overflow_v, "%g"))
@@ -1127,7 +1276,11 @@ class ALMPlace(BasicPlace.BasicPlace):
                                 "ALM invariant violated: %s" % inv)
 
                 if not rho_frozen:
-                    if eplace and model.rho_overflow_gate == "ov":
+                    if getattr(model, "rho_held", False):
+                        logging.info(
+                            "ALM wl-dual finisher hold rho outer=%d rho=%g t=%g"
+                            % (outer, rho, 1.0 / max(float(rho), 1e-30)))
+                    elif eplace and model.rho_overflow_gate == "ov":
                         # Progress variable is overflow, not outer count.
                         # ov0 freezes on the first measured overflow.
                         if ov_o0 is None:
@@ -1336,6 +1489,10 @@ class ALMPlace(BasicPlace.BasicPlace):
                                 (outer, overflow_v, rho))
                 if kkt_declared or semantic_ok:
                     if two_phase_on(model) and model.tail_phase == 1:
+                        if wl_dual_finisher_on(model):
+                            logging.info(
+                                "ALM wl-dual finisher no-op "
+                                "(tail_two_phase=on) outer=%d" % outer)
                         # S2: phase 1 has reached the standard stop test.  Do
                         # NOT stop -- drop the tail and re-run the whole ALM
                         # machine as if this placement were the initial one.
@@ -1440,6 +1597,30 @@ class ALMPlace(BasicPlace.BasicPlace):
                         exit_reason = "budget"
                         iteration += 1
                         continue
+                    if PlaceObjALM.should_enter_wl_dual_finisher(
+                            model, semantic_ok):
+                        # First overflow gate: snapshot and open λ.  Do not
+                        # call enter_tail_phase2 -- that remelts ρ/t/μ.
+                        phase1_snapshot = capture_placement_snapshot(
+                            model, pos, optimizer, rho, hpwl, overflow_v)
+                        r1_enter = float(phase1_snapshot["r1_max"])
+                        model.enter_wl_dual_finisher()
+                        finish_used = 0
+                        finish_plateau = 0
+                        finish_prev_hpwl = hpwl
+                        finish_best = None
+                        finish_rollback = 0
+                        logging.info(
+                            "ALM wl-dual finisher enter outer=%d ov=%g "
+                            "HPWL=%g rho=%g t=%g density_weight=%g "
+                            "r1_enter=%g finish_outers=%d finish_inner=%d"
+                            % (outer, overflow_v, hpwl, rho,
+                               1.0 / max(float(rho), 1e-30),
+                               float(model.density_weight), r1_enter,
+                               int(model.finish_outers),
+                               int(model.finish_inner)))
+                        iteration += 1
+                        continue
                     if in_tail_phase2(model) and not phase2_stop_armed:
                         # Phase 2 has not yet witnessed a re-melt, so this is
                         # still the placement the switch handed it.  Stopping
@@ -1448,6 +1629,10 @@ class ALMPlace(BasicPlace.BasicPlace):
                         logging.info(
                             "ALM two-phase stop hold (awaiting re-melt) "
                             "outer=%d ov=%g rho=%g" % (outer, overflow_v, rho))
+                    elif in_wl_dual_finisher(model):
+                        # Overflow is still at/under the gate.  Phase 2 has
+                        # its own budget / r1 / plateau / abort stop below.
+                        pass
                     else:
                         if (model.tail_mode != "off" and not tail_force_mid_done
                                 and outer != 0 and 0.2 <= overflow_v <= 0.6):
@@ -1457,8 +1642,75 @@ class ALMPlace(BasicPlace.BasicPlace):
                         exit_reason = "kkt" if kkt_declared else "overflow"
                         logging.info("ALM stop: %s residuals=%s" % (exit_reason, residuals))
                         break
+                if in_wl_dual_finisher(model) and phase1_snapshot is not None:
+                    finish_used += 1
+                    r1_max_now, r1_rms_now = PlaceObjALM.last_d_r1_stats(
+                        getattr(model, "last_d", None))
+                    if overflow_v <= float(params.stop_overflow):
+                        if (finish_best is None
+                                or hpwl < float(finish_best["hpwl"])):
+                            finish_best = capture_placement_snapshot(
+                                model, pos, optimizer, rho, hpwl,
+                                overflow_v)
+                    if finish_prev_hpwl is None:
+                        finish_prev_hpwl = hpwl
+                    elif hpwl >= finish_prev_hpwl:
+                        finish_plateau += 1
+                    else:
+                        finish_plateau = 0
+                    finish_prev_hpwl = hpwl
+                    action, reason = PlaceObjALM.finisher_stop_decision(
+                        overflow_v, float(params.stop_overflow),
+                        float(model.finish_ov_eps),
+                        finish_plateau, int(model.finish_hpwl_plateau),
+                        r1_max_now, r1_enter, float(model.finish_r1_tol),
+                        finish_used, int(model.finish_outers))
+                    logging.info(
+                        "ALM wl-dual finisher step outer=%d used=%d/%d "
+                        "HPWL=%g overflow=%g r1_max=%g r1_rms=%g "
+                        "r1_enter=%g plateau=%d action=%s reason=%s" %
+                        (outer, finish_used, int(model.finish_outers),
+                         hpwl, overflow_v, r1_max_now, r1_rms_now,
+                         r1_enter, finish_plateau, action, reason or "NA"))
+                    if action == "rollback":
+                        rho, hpwl, overflow_v = rollback_to_phase1_snapshot(
+                            model, pos, optimizer, phase1_snapshot)
+                        finish_rollback = 1
+                        exit_reason = reason
+                        logging.info(
+                            "ALM wl-dual finisher rollback outer=%d "
+                            "reason=%s HPWL=%g overflow=%g" %
+                            (outer, reason, hpwl, overflow_v))
+                        break
+                    if action == "stop":
+                        rho, hpwl, overflow_v, finish_rollback = (
+                            choose_finisher_exit(
+                                model, pos, optimizer, phase1_snapshot,
+                                finish_best))
+                        exit_reason = reason
+                        if finish_rollback:
+                            exit_reason = reason + "+abort_worse"
+                        logging.info(
+                            "ALM wl-dual finisher stop outer=%d reason=%s "
+                            "rollback=%d HPWL=%g overflow=%g" %
+                            (outer, exit_reason, finish_rollback, hpwl,
+                             overflow_v))
+                        break
                 exit_reason = "budget"
                 iteration += 1
+
+            if (in_wl_dual_finisher(model) and phase1_snapshot is not None
+                    and exit_reason == "budget"):
+                rho, hpwl, overflow_v, finish_rollback = choose_finisher_exit(
+                    model, pos, optimizer, phase1_snapshot, finish_best)
+                if finish_rollback:
+                    exit_reason = "finish_outer_budget+abort_worse"
+                else:
+                    exit_reason = "finish_outer_budget"
+                logging.info(
+                    "ALM wl-dual finisher stop outer=end reason=%s "
+                    "rollback=%d HPWL=%g overflow=%g" %
+                    (exit_reason, finish_rollback, hpwl, overflow_v))
 
             if (collapse_diag_enabled
                     and collapse_diag_last_outer is not None
@@ -1755,7 +2007,7 @@ class ALMPlace(BasicPlace.BasicPlace):
             optimizer.step()
             if getattr(model, "p7_log", 0):
                 model._p7_opt_evals += optimizer.param_groups[0]["obj_eval_count"] - _p7_c0
-            if used % interval == 0:
+            if used % interval == 0 and not getattr(model, "mu_held", False):
                 _do_mu_update = ((mu_cap == 0)
                                  or (model.eplace_mu_iter < mu_cap))
                 hpwl = float(self.op_collections.hpwl_op(pos))

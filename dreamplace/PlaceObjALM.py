@@ -99,6 +99,133 @@ def validate_wl_dual_config(alm):
     return wl_dual
 
 
+def _finisher_on_off(alm, key, default):
+    raw = alm.get(key, default)
+    value = str(raw)
+    if value not in ("off", "on"):
+        raise ValueError("alm.%s must be 'off' or 'on', got %r" % (key, raw))
+    return value
+
+
+def _finisher_pos_int(alm, key, default):
+    raw = alm.get(key, default)
+    if isinstance(raw, bool):
+        raise ValueError(
+            "alm.%s must be an int >= 1 (not bool), got %r" % (key, raw))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.%s must be an int >= 1, got %r" % (key, raw))
+    if value < 1 or float(raw) != float(value):
+        raise ValueError(
+            "alm.%s must be an int >= 1, got %r" % (key, raw))
+    return value
+
+
+def validate_wl_dual_finisher_config(alm, wl_dual, density_model,
+                                     tail_two_phase):
+    """Validate the opt-in overflow-gate wl_dual finisher. Default is off."""
+    mode = str(alm.get("wl_dual_finisher", "off"))
+    if mode not in ("off", "on"):
+        raise ValueError(
+            "alm.wl_dual_finisher must be 'off' or 'on', got %r"
+            % (alm.get("wl_dual_finisher"),))
+    finish_outers = _finisher_pos_int(alm, "finish_outers", 30)
+    finish_inner = _finisher_pos_int(alm, "finish_inner", 1)
+    finish_hpwl_plateau = _finisher_pos_int(alm, "finish_hpwl_plateau", 3)
+    try:
+        finish_r1_tol = float(alm.get("finish_r1_tol", 0.3))
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.finish_r1_tol must be a finite float > 0, got %r"
+            % (alm.get("finish_r1_tol"),))
+    if not (math.isfinite(finish_r1_tol) and finish_r1_tol > 0.0):
+        raise ValueError(
+            "alm.finish_r1_tol must be a finite float > 0, got %r"
+            % (alm.get("finish_r1_tol"),))
+    finish_hold_rho = _finisher_on_off(alm, "finish_hold_rho", "on")
+    finish_hold_mu = _finisher_on_off(alm, "finish_hold_mu", "on")
+    finish_abort_if_worse = _finisher_on_off(alm, "finish_abort_if_worse", "on")
+    try:
+        finish_ov_eps = float(alm.get("finish_ov_eps", 0.005))
+    except (TypeError, ValueError):
+        raise ValueError(
+            "alm.finish_ov_eps must be a finite float >= 0, got %r"
+            % (alm.get("finish_ov_eps"),))
+    if not (math.isfinite(finish_ov_eps) and finish_ov_eps >= 0.0):
+        raise ValueError(
+            "alm.finish_ov_eps must be a finite float >= 0, got %r"
+            % (alm.get("finish_ov_eps"),))
+    if mode == "on":
+        if str(wl_dual) != "none":
+            raise ValueError(
+                "alm.wl_dual_finisher='on' requires alm.wl_dual='none' "
+                "at startup (do not open λ from outer 0), got %r" % (wl_dual,))
+        if str(density_model) != "eplace":
+            raise ValueError(
+                "alm.wl_dual_finisher='on' requires alm.density_model="
+                "'eplace', got %r" % (density_model,))
+        if str(tail_two_phase) == "on":
+            raise ValueError(
+                "alm.wl_dual_finisher='on' is mutually exclusive with "
+                "alm.tail_two_phase='on'")
+    return (mode, finish_outers, finish_inner, finish_r1_tol,
+            finish_hold_rho, finish_hold_mu, finish_abort_if_worse,
+            finish_hpwl_plateau, finish_ov_eps)
+
+
+def last_d_r1_stats(d):
+    """max|d| and RMS(d) from the cached prox residual. d=None -> nan."""
+    if d is None or (not torch.is_tensor(d)) or int(d.numel()) == 0:
+        if d is not None and torch.is_tensor(d) and int(d.numel()) == 0:
+            return 0.0, 0.0
+        return float("nan"), float("nan")
+    x = d.detach()
+    r1_max = float(x.abs().max())
+    r1_rms = float(torch.sqrt(torch.mean(x.float() * x.float())))
+    return r1_max, r1_rms
+
+
+def finisher_stop_decision(overflow, stop_overflow, ov_eps,
+                           plateau_streak, plateau_k,
+                           r1_max, r1_enter, r1_tol,
+                           finish_used, finish_outers):
+    """Phase-2 stop policy. Does not apply abort_if_worse or write state.
+
+    Returns (action, reason) with action in {'continue', 'stop', 'rollback'}.
+    """
+    if float(overflow) > float(stop_overflow) + float(ov_eps):
+        return "rollback", "overflow_abort"
+    if int(finish_used) >= int(finish_outers):
+        return "stop", "finish_budget"
+    r1_max_f = float(r1_max)
+    r1_enter_f = float(r1_enter)
+    if (math.isfinite(r1_max_f) and math.isfinite(r1_enter_f)
+            and r1_enter_f > 0.0
+            and r1_max_f <= float(r1_tol) * r1_enter_f
+            and float(overflow) <= float(stop_overflow)):
+        return "stop", "finish_r1"
+    if int(plateau_streak) >= int(plateau_k):
+        return "stop", "finish_hpwl_plateau"
+    return "continue", ""
+
+
+def should_enter_wl_dual_finisher(model, semantic_ok):
+    """True only at the first overflow gate of a dual-free Phase 1."""
+    if not semantic_ok:
+        return False
+    if getattr(model, "wl_dual_finisher", "off") != "on":
+        return False
+    if getattr(model, "tail_two_phase", "off") == "on":
+        return False
+    if int(getattr(model, "wl_dual_phase", 1)) == 2:
+        return False
+    if getattr(model, "wl_dual", "none") != "none":
+        return False
+    return True
+
+
 def validate_t_min_stop_rule_config(alm, t_min_rows, stop_rule):
     """Validate the narrowly-scoped Moreau-radius floor and WA stop rule."""
     density_model = str(alm.get("density_model", "eplace"))
@@ -748,6 +875,16 @@ class PlaceObjALM(nn.Module):
          self.den_pace_max_holds) = validate_den_pace_config(
              alm, getattr(params, "stop_overflow", None), self.density_model,
              self.wl_dual, self.inner_steps)
+        (self.wl_dual_finisher, self.finish_outers, self.finish_inner,
+         self.finish_r1_tol, self.finish_hold_rho, self.finish_hold_mu,
+         self.finish_abort_if_worse, self.finish_hpwl_plateau,
+         self.finish_ov_eps) = validate_wl_dual_finisher_config(
+             alm, self.wl_dual, self.density_model, self.tail_two_phase)
+        # Runtime phase.  Stays 1 forever when the finisher is off, so every
+        # existing branch that reads wl_dual / rho / μ is unchanged.
+        self.wl_dual_phase = 1
+        self.rho_held = False
+        self.mu_held = False
         # Cadence of the gamma_tail retune.  "outer" is the S0/S1
         # once-per-outer schedule; "inner" additionally retunes gamma_tail on
         # every Nesterov step of phase 1, which is what the WA baseline does.
@@ -1316,6 +1453,34 @@ class PlaceObjALM(nn.Module):
         if ov <= lo:
             return 0.0
         return float(self.tail_mu) * (ov - lo) / (hi - lo)
+
+    def enter_wl_dual_finisher(self):
+        """Open λ on the current Moreau+ePlace problem. Do not remelt.
+
+        Phase 1 has already reached the overflow gate.  This only flips
+        wl_dual to alm, zeros λ, and holds ρ/t and μ.  It must not call
+        enter_tail_phase2 or derive_rho_homotopy: those reset the schedule
+        and have melted a legal placement (overflow 0.044 → 0.65).
+        """
+        if getattr(self, "wl_dual_finisher", "off") != "on":
+            raise RuntimeError(
+                "enter_wl_dual_finisher requires alm.wl_dual_finisher='on', "
+                "got %r" % (getattr(self, "wl_dual_finisher", None),))
+        if getattr(self, "tail_two_phase", "off") == "on":
+            raise RuntimeError(
+                "enter_wl_dual_finisher must not run when "
+                "alm.tail_two_phase='on'")
+        if self.wl_dual != "none":
+            raise RuntimeError(
+                "enter_wl_dual_finisher requires wl_dual='none' at the "
+                "overflow gate, got %r" % (self.wl_dual,))
+        self.wl_dual = "alm"
+        self.wl_dual_phase = 2
+        if getattr(self, "lam", None) is not None:
+            self.lam.zero_()
+        self.rho_held = (getattr(self, "finish_hold_rho", "on") == "on")
+        self.mu_held = (getattr(self, "finish_hold_mu", "on") == "on")
+        return self.wl_dual_phase
 
     def enter_tail_phase2(self):
         """S2: switch to the pure-Moreau phase and make it effective NOW.
@@ -2146,6 +2311,8 @@ class PlaceObjALM(nn.Module):
         return torch.where(active, s_e, torch.ones_like(s_e))
 
     def set_rho_bar(self, rho_bar):
+        if getattr(self, "rho_held", False):
+            return
         if torch.is_tensor(rho_bar):
             self.rho_bar.copy_(rho_bar.to(
                 dtype=self.rho_bar.dtype, device=self.rho_bar.device))
@@ -3201,6 +3368,8 @@ class PlaceObjALM(nn.Module):
     def update_density_weight_hpwl(self, cur_hpwl, prev_hpwl, iteration,
                                    density_penalty=None):
         """RePlAce μ update copied from PlaceObj.update_density_weight_op_hpwl."""
+        if getattr(self, "mu_held", False):
+            return None
         if getattr(self, "den_law", "eplace") == "liao":
             if density_penalty is None:
                 density_penalty = self.last_e

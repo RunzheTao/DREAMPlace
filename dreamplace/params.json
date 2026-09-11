@@ -375,7 +375,16 @@
             "eplace_precond": "rho_scaled",
             "precond_scale_match": 1,
             "den_law": "eplace",
-            "collapse_diag": 0
+            "collapse_diag": 0,
+            "wl_dual_finisher": "off",
+            "finish_outers": 30,
+            "finish_inner": 1,
+            "finish_r1_tol": 0.3,
+            "finish_hold_rho": "on",
+            "finish_hold_mu": "on",
+            "finish_abort_if_worse": "on",
+            "finish_hpwl_plateau": 3,
+            "finish_ov_eps": 0.005
     }
     },
 "macro_halo_y": {
