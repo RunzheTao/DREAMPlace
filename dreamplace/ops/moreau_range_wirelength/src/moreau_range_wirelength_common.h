@@ -211,7 +211,7 @@ ALM_HOST_DEVICE inline T net_axis_forward(
     const T* coord, const T* lam_axis, const int* flat_netpin, int begin,
     int end, T rho_e, T weight, const T* rho_net, const int* rho_pin_net,
     T* d_axis, T* rho_pin_axis, T* z, T* dloc, int* order, T* ascending,
-    T* desc, T* d_sorted, int side_k = 1) {
+    T* desc, T* d_sorted, int side_k = 1, int write_rho_pin = 1) {
   int degree = end - begin;
   if (degree <= 0) {
     return 0;
@@ -238,7 +238,9 @@ ALM_HOST_DEVICE inline T net_axis_forward(
   for (int k = 0; k < degree; ++k) {
     int pin = flat_netpin[begin + k];
     d_axis[pin] = dloc[k];
-    rho_pin_axis[pin] = rho_net[rho_pin_net[pin]];
+    if (write_rho_pin) {
+      rho_pin_axis[pin] = rho_net[rho_pin_net[pin]];
+    }
   }
   return weight * span + static_cast<T>(0.5) * rho_e * d2 -
          lam_sq / (static_cast<T>(2) * rho_e);

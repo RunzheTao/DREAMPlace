@@ -45,9 +45,11 @@ class MoreauRangeWirelengthFunction(Function):
     def forward(ctx, pin_pos, lam, flat_netpin, netpin_start, rho_net,
                 net_weights, net_mask, deterministic_flag, side_k=1,
                 rho_pin_net=None, small_net_ids=None, medium_net_ids=None,
-                large_net_ids=None):
+                large_net_ids=None, reuse_rho_pin=None, fill_rho_pin=1):
         pin_pos_flat = pin_pos.view(pin_pos.numel())
         lam_flat = lam.view(lam.numel())
+        reuse = reuse_rho_pin
+        fill = int(fill_rho_pin)
         if rho_pin_net is None:
             # Compatibility path for the historical 8/9-position apply API.
             # Keep its exact Python rho expansion; nn.Module passes the cached
@@ -55,24 +57,28 @@ class MoreauRangeWirelengthFunction(Function):
             rho_pin = _rho_pin(
                 rho_net, netpin_start, pin_pos_flat.numel() // 2, pin_pos_flat)
             rho_pin_net = _rho_pin_net_index(netpin_start)
+            reuse = rho_pin
+            fill = 0
         else:
             rho_pin = None
+        if (small_net_ids is None or medium_net_ids is None
+                or large_net_ids is None):
+            small_net_ids, medium_net_ids, large_net_ids = \
+                _degree_buckets(netpin_start)
         if pin_pos_flat.is_cuda:
             func = moreau_range_wirelength_cuda.forward
-            if (small_net_ids is None or medium_net_ids is None
-                    or large_net_ids is None):
-                small_net_ids, medium_net_ids, large_net_ids = \
-                    _degree_buckets(netpin_start)
             wl, d, native_rho_pin = func(
                 pin_pos_flat, lam_flat, flat_netpin, netpin_start, rho_net,
                 rho_pin_net, net_weights, net_mask, small_net_ids,
                 medium_net_ids, large_net_ids, int(deterministic_flag),
                 int(side_k))
         else:
-            func = moreau_range_wirelength_cpp.forward
-            wl, d, native_rho_pin = func(
+            if reuse is None:
+                reuse = pin_pos_flat.new_empty(0)
+            wl, d, native_rho_pin = moreau_range_wirelength_cpp.forward(
                 pin_pos_flat, lam_flat, flat_netpin, netpin_start, rho_net,
-                rho_pin_net, net_weights, net_mask, int(side_k))
+                rho_pin_net, net_weights, net_mask, small_net_ids,
+                medium_net_ids, large_net_ids, int(side_k), reuse, fill)
         if rho_pin is None:
             rho_pin = native_rho_pin
         ctx.save_for_backward(d, rho_pin)
@@ -95,8 +101,9 @@ class MoreauRangeWirelengthFunction(Function):
             grad_pin = moreau_range_wirelength_cuda.backward(
                 scale, rho_pin, d)
         else:
-            grad_pin = scale * rho_pin * d
-        grads = (grad_pin,) + (None,) * 12
+            grad_pin = moreau_range_wirelength_cpp.backward(
+                scale, rho_pin, d)
+        grads = (grad_pin,) + (None,) * 14
         return grads[:len(ctx.needs_input_grad)]
 
 
@@ -119,10 +126,30 @@ class MoreauRangeWirelength(nn.Module):
         self.register_buffer("small_net_ids", small, persistent=False)
         self.register_buffer("medium_net_ids", medium, persistent=False)
         self.register_buffer("large_net_ids", large, persistent=False)
+        self._rho_pin_cache = None
+        self._rho_pin_key = None
+
+    def _cpu_rho_pin_state(self, pin_pos, rho_net):
+        n = int(pin_pos.numel())
+        key = (int(rho_net.data_ptr()), int(rho_net._version),
+               int(rho_net.numel()), pin_pos.dtype, str(pin_pos.device), n)
+        cache = self._rho_pin_cache
+        if (cache is not None and self._rho_pin_key == key
+                and cache.numel() == n and cache.dtype == pin_pos.dtype
+                and cache.device == pin_pos.device):
+            return cache, 0
+        buf = pin_pos.new_empty(n)
+        self._rho_pin_cache = buf
+        self._rho_pin_key = key
+        return buf, 1
 
     def forward(self, pin_pos, lam, rho_net):
+        reuse = None
+        fill = 1
+        if not pin_pos.is_cuda:
+            reuse, fill = self._cpu_rho_pin_state(pin_pos, rho_net)
         return MoreauRangeWirelengthFunction.apply(
             pin_pos, lam, self.flat_netpin, self.netpin_start, rho_net,
             self.net_weights, self.net_mask, self.deterministic_flag,
             self.side_k, self.rho_pin_net, self.small_net_ids,
-            self.medium_net_ids, self.large_net_ids)
+            self.medium_net_ids, self.large_net_ids, reuse, fill)
