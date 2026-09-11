@@ -323,14 +323,16 @@
     "default": 0
     },
 "alm": {
-    "description": "ALM exact-HPWL options (consumed only when alm_opt_flag=1)",
+    "description": "ALM exact-HPWL options (consumed only when alm_opt_flag=1). Default path is ePlace density and dual-free Moreau (wl_dual=none, one Nesterov step per outer).",
     "default": {
         "eta_t": 4.0,
         "delta_gap": 0.01,
         "ramp_rounds": 20,
         "kappa_rho_max": 2.0,
-        "outer_rounds": 30,
-        "inner_steps": 20,
+        "outer_rounds": 1600,
+        "inner_steps": 1,
+        "inner_steps_max": 1,
+        "wl_dual": "none",
         "keep_momentum_after_freeze": 1,
         "per_net_rho": 1,
         "sigma0_scale": 1.0,
@@ -364,7 +366,7 @@
             "transport_mu_tail": 0.15,
             "divergence_window": 0,
             "cap_util_scale": 0.0,
-            "density_model": "phr",
+            "density_model": "eplace",
             "eplace_weight_interval": 0,
             "rho_overflow_gate": "off",
             "lambda_overflow_gate": "off",

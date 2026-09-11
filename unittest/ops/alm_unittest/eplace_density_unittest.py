@@ -197,12 +197,16 @@ def _init_raise(alm, placedb=None, enable_fillers=1):
     pom.PlaceObjALM.__init__(obj, params, db, None, None)
 
 
-class TestTE0DefaultPhr(unittest.TestCase):
-    def test_params_json_default_phr(self):
+class TestTE0DefaultEplace(unittest.TestCase):
+    def test_params_json_default_eplace(self):
         path = os.path.join(INSTALL_OR_SRC, "dreamplace", "params.json")
         with open(path) as f:
             payload = json.load(f)
-        self.assertEqual(payload["alm"]["default"]["density_model"], "phr")
+        self.assertEqual(payload["alm"]["default"]["density_model"], "eplace")
+        self.assertEqual(payload["alm"]["default"]["wl_dual"], "none")
+        self.assertEqual(payload["alm"]["default"]["inner_steps"], 1)
+        self.assertEqual(payload["alm"]["default"]["inner_steps_max"], 1)
+        self.assertEqual(payload["alm"]["default"]["outer_rounds"], 1600)
         self.assertEqual(payload["alm"]["default"]["eplace_weight_interval"], 0)
         self.assertEqual(payload["alm"]["default"]["rho_overflow_gate"], "off")
         self.assertEqual(payload["alm"]["default"]["lambda_overflow_gate"], "off")
@@ -212,20 +216,19 @@ class TestTE0DefaultPhr(unittest.TestCase):
         self.assertEqual(payload["alm"]["default"]["den_law"], "eplace")
         self.assertEqual(payload["alm"]["default"]["collapse_diag"], 0)
 
-    def test_default_has_no_eplace_op(self):
+    def test_explicit_phr_has_no_eplace_op(self):
         model = _build_toy("phr")
         self.assertEqual(model.density_model, "phr")
         self.assertTrue(model.eplace_op is None)
         self.assertTrue(hasattr(model, "density_op"))
 
-    def test_omitted_key_is_phr(self):
-        model = _build_toy("phr")
-        obj = pom.PlaceObjALM.__new__(pom.PlaceObjALM)
-        self.assertEqual(pom.PlaceObjALM._parse_density_model({}), "phr")
+    def test_omitted_key_is_eplace(self):
+        self.assertEqual(pom.PlaceObjALM._parse_density_model({}), "eplace")
+        model = _build_toy("eplace")
+        self.assertEqual(model.density_model, "eplace")
         self.assertEqual(model.den_law, "eplace")
         self.assertEqual(model.collapse_diag, 0)
-        self.assertIs(model.eplace_op, None)
-        del obj
+        self.assertIsNotNone(model.eplace_op)
 
 
 class TestTE1FailFast(unittest.TestCase):
@@ -867,7 +870,7 @@ class TestTE10EplacePrecond(unittest.TestCase):
         with open(path) as f:
             payload = json.load(f)
         self.assertEqual(payload["alm"]["default"]["eplace_precond"], "rho_scaled")
-        self.assertEqual(payload["alm"]["default"]["density_model"], "phr")
+        self.assertEqual(payload["alm"]["default"]["density_model"], "eplace")
 
     def test_rho_scaled_matches_hand_formula(self):
         model = self._model(0.01, 1e-3)
@@ -1908,9 +1911,9 @@ class TestS2TwoPhase(unittest.TestCase):
             _init_raise(alm, _NS(num_filler_nodes=4, regions=[]))
 
     def test_two_phase_on_requires_eplace(self):
-        # density_model defaults to phr, and phr is named explicitly too
-        for alm in ({"density_mode": "A", "tail_mode": "wa",
-                     "tail_two_phase": "on"},
+        # PHR (explicit) cannot host the two-phase tail switch.
+        for alm in ({"density_mode": "A", "density_model": "phr",
+                     "tail_mode": "wa", "tail_two_phase": "on"},
                     {"density_mode": "A", "density_model": "phr",
                      "tail_mode": "lse", "tail_two_phase": "on"}):
             with self.assertRaisesRegex(

@@ -1,7 +1,7 @@
 ##
 # @file   PlaceObjALM.py
-# @brief  ALM objective: Moreau envelope WL + PHR density (default), or
-#         Moreau WL + ePlace electrostatic density when alm.density_model=eplace.
+# @brief  ALM objective: Moreau envelope WL + ePlace electrostatic density
+#         (default). PHR density remains available via alm.density_model=phr.
 #
 
 import hashlib
@@ -34,8 +34,8 @@ def _alm_cfg(params):
 
 
 def validate_wl_dual_config(alm):
-    """Validate the dual-free arm without constructing placement operators."""
-    wl_dual = str(alm.get("wl_dual", "alm"))
+    """Validate wirelength dual mode. Default is dual-free (`none`)."""
+    wl_dual = str(alm.get("wl_dual", "none"))
     if wl_dual not in ("alm", "none"):
         raise ValueError(
             "alm.wl_dual must be 'alm' or 'none', got %r" % (wl_dual,))
@@ -58,7 +58,7 @@ def validate_wl_dual_config(alm):
             "alm.wl_dual='none' requires alm.tail_gamma_cadence='outer', "
             "got 'inner'")
     try:
-        inner_steps = int(alm.get("inner_steps", 20))
+        inner_steps = int(alm.get("inner_steps", 1))
     except (TypeError, ValueError):
         raise ValueError(
             "alm.inner_steps must be 1 when alm.wl_dual='none', got %r"
@@ -66,7 +66,7 @@ def validate_wl_dual_config(alm):
     if inner_steps != 1:
         raise ValueError(
             "alm.inner_steps must be 1 when alm.wl_dual='none', got %r"
-            % (alm.get("inner_steps", 20),))
+            % (alm.get("inner_steps", 1),))
     try:
         inner_steps_max = int(alm.get("inner_steps_max", inner_steps))
     except (TypeError, ValueError):
@@ -101,7 +101,7 @@ def validate_wl_dual_config(alm):
 
 def validate_t_min_stop_rule_config(alm, t_min_rows, stop_rule):
     """Validate the narrowly-scoped Moreau-radius floor and WA stop rule."""
-    density_model = str(alm.get("density_model", "phr"))
+    density_model = str(alm.get("density_model", "eplace"))
     tail_two_phase = str(alm.get("tail_two_phase", "off"))
 
     if t_min_rows > 0.0:
@@ -512,7 +512,7 @@ class PlaceObjALM(nn.Module):
                 raise ValueError(
                     "alm.inner_budget_mode='until_eps' requires "
                     "density_model='eplace'")
-        _inner_steps = int(alm.get("inner_steps", 20))
+        _inner_steps = int(alm.get("inner_steps", 1))
         self.inner_steps = _inner_steps
         self.inner_steps_max = int(alm.get("inner_steps_max", _inner_steps))
         if self.inner_steps_max < _inner_steps:
@@ -1708,7 +1708,7 @@ class PlaceObjALM(nn.Module):
 
     @staticmethod
     def _parse_density_model(alm):
-        model = alm.get("density_model", "phr")
+        model = alm.get("density_model", "eplace")
         if model not in ("phr", "eplace"):
             raise ValueError(
                 "alm.density_model must be 'phr' or 'eplace', got %r" % (model,))

@@ -1,7 +1,8 @@
 ##
 # @file   ALMPlace.py
-# @brief  Outer ALM loop + inner projected Nesterov.  GP after that copies
-#         NonLinearPlace.py:877-928 legalization / detailed placement.
+# @brief  Outer ALM loop + inner projected Nesterov.  Default is dual-free
+#         Moreau (wl_dual=none): one Nesterov step per outer.  GP after that
+#         copies NonLinearPlace.py:877-928 legalization / detailed placement.
 #
 
 import copy
@@ -619,8 +620,8 @@ class ALMPlace(BasicPlace.BasicPlace):
                     "ALM STWL stwl_mode=%s stwl_k=[%d,%d]" %
                     (_stwl_mode, model.stwl_kmin, model.stwl_kmax))
 
-            outer_rounds = int(alm.get("outer_rounds", 30))
-            inner_steps = int(alm.get("inner_steps", 20))
+            outer_rounds = int(alm.get("outer_rounds", 1600))
+            inner_steps = int(alm.get("inner_steps", 1))
             # R14 ruling 11: validate the guard window before the loop, not on
             # the guard's first call (which is hundreds of rounds in).
             _div_window = resolve_divergence_window(alm, outer_rounds)
@@ -1815,7 +1816,7 @@ class ALMPlace(BasicPlace.BasicPlace):
     def _check_divergence(self, x, best_metric, params, window=50,
                           threshold=0.05, phase2=False):
         # Upstream NonLinearPlace uses a fixed window=50, which WA fills over
-        # hundreds of iterations. ALM outer_rounds default is 30, so window=50
+        # hundreds of iterations. ALM outer_rounds default is 1600, so window=50
         # never filled and this guard was dead (Phase 2 P1-2). Scale to the
         # actual outer budget: min(50, max(outer_rounds // 2, 5)).
         #
@@ -1834,7 +1835,7 @@ class ALMPlace(BasicPlace.BasicPlace):
         # and the explicit-key semantics are untouched.  phase2 defaults False,
         # so every default-path call resolves exactly the pre-S3 window.
         alm = _alm_cfg(params)
-        outer_rounds = int(alm.get("outer_rounds", 30))
+        outer_rounds = int(alm.get("outer_rounds", 1600))
         explicit = resolve_divergence_window(alm, outer_rounds)
         if explicit > 0:
             window = explicit

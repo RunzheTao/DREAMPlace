@@ -34,8 +34,8 @@ def _init_until_guard(alm):
 
 
 class TestWlDualGuards(unittest.TestCase):
-    def test_default_is_alm(self):
-        self.assertEqual(validate({}), "alm")
+    def test_default_is_none(self):
+        self.assertEqual(validate({}), "none")
 
     def test_bad_enum_raises(self):
         with self.assertRaisesRegex(ValueError, r"alm\.wl_dual.*alm.*none"):
