@@ -49,5 +49,15 @@ if(TARGET OpenMP::OpenMP_CXX)
   target_link_libraries(density_window_selftest PRIVATE OpenMP::OpenMP_CXX)
 endif()
 
+add_executable(density_window_eval
+  src/density_window_eval.cpp
+  src/density_window_io.cpp
+  src/density_window_cpu.cpp)
+target_include_directories(density_window_eval PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_features(density_window_eval PRIVATE cxx_std_17)
+if(TARGET OpenMP::OpenMP_CXX)
+  target_link_libraries(density_window_eval PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
 file(GLOB INSTALL_SRCS ${CMAKE_CURRENT_SOURCE_DIR}/*.py)
 install(FILES ${INSTALL_SRCS} DESTINATION dreamplace/ops/${OP_NAME})

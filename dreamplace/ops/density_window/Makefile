@@ -12,11 +12,13 @@ CXXFLAGS ?= -O2 -std=c++17 -I src
 NVCCFLAGS ?= -O2 -std=c++17 -I src --expt-relaxed-constexpr -arch=sm_120
 
 CPU_SRC = src/density_window_cpu.cpp
+IO_SRC = src/density_window_io.cpp
 SELFTEST_SRC = src/density_window_selftest.cpp
+EVAL_SRC = src/density_window_eval.cpp
 
-.PHONY: all selftest cuda-smoke test clean
+.PHONY: all selftest cuda-smoke eval test clean
 
-all: selftest
+all: selftest eval
 
 selftest: density_window_selftest
 
@@ -30,8 +32,13 @@ density_window_cuda_smoke: src/density_window_cuda_smoke.cpp src/density_window_
 		src/density_window_cuda_smoke.cpp src/density_window_cuda.cpp \
 		src/density_window_cuda_kernel.cu $(CPU_SRC)
 
+eval: density_window_eval
+
+density_window_eval: $(EVAL_SRC) $(IO_SRC) $(CPU_SRC) src/density_window_io.h src/density_window_cpu.h
+	$(CXX) $(CXXFLAGS) -o $@ $(EVAL_SRC) $(IO_SRC) $(CPU_SRC)
+
 test: selftest
 	./density_window_selftest
 
 clean:
-	rm -f density_window_selftest density_window_cuda_smoke
+	rm -f density_window_selftest density_window_cuda_smoke density_window_eval

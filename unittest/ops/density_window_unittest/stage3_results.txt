@@ -1,0 +1,16 @@
+# Prototype-only aligned metrics. Official PlaceObjALM scoring unchanged.
+# Evaluator: dreamplace/ops/density_window/src (C++). Python is glue.
+#
+# stock-a1-gp = existing DREAMPlace run
+#   .../adaptec1_s1000_dreamplace_N1_ep0_1777172978802/results/adaptec1/adaptec1.gp.pl
+#   logged wHPWL 7.416926e7, last GP overflow 0.036 (electric kernel), then DP
+# stock-simple-gp = stock DREAMPlace install on unittest simple (gpu=0)
+#   GP overflow stuck at 0.426; legalization wrote HPWL 362
+# simple-dw = density-window HPWL ALM from piled init; did not reach R_prim=0
+#
+# label              n_mov    bins  R_prim      S_hard      S_bin       HPWL        notes
+stock-a1-gp          210904   512   5.21e-16    0.00e+00    1.48e-17    7.451736e7  eval 0.21s; HPWL vs log 7.417e7 (~0.5%)
+a1-eplace-ip         210904   512   7.88e+03    9.69e-01    9.69e-01    4.147078e7  sanity: evaluator not stuck at 0
+stock-simple-gp      8        8     ~0          0           0           3.620000e2  legalized stock
+simple-dw-before     8        8     4.93e+00    6.94e-01    6.68e-01    2.295000e2  piled init
+simple-dw-after      8        8     3.83e+00    5.00e-01    4.51e-01    4.988895e2  120 outer; not stopped
