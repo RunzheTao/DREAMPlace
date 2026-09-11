@@ -1,0 +1,4 @@
+density_window_selftest
+density_window_cuda_smoke
+*.o
+*.so

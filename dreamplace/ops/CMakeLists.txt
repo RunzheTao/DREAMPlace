@@ -37,6 +37,7 @@ add_subdirectory(pin_weight_sum)
 add_subdirectory(timing)
 add_subdirectory(timing_heterosta)
 add_subdirectory(triangle_density)
+add_subdirectory(density_window)
 # gift initial placement 
 add_subdirectory(gift_init)
 
