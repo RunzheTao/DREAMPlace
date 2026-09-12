@@ -91,7 +91,11 @@ struct AlmKnobs {
     double stop = 1e-6;
     int ignore_net_degree = 100;
     int pile = 1;
+    int keep_init = 0;          // 1 = do not pile/spread; keep .pl
     int verbose = 1;
+    int force_fast = -1;        // -1 auto, 0 GS, 1 Jacobi gather
+    double time_limit_sec = 0;  // 0 = none
+    double outer_watchdog_sec = 180;
 };
 
 AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, const AlmKnobs& k);

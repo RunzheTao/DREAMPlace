@@ -41,6 +41,15 @@ void evaluate_finest_soft(const WindowProblem& p, const CellView& cells,
 void evaluate_finest_hard(const WindowProblem& p, const CellView& cells,
                           const FixView& fix, std::vector<double>* g0);
 
+// O(support) scatter. Same residual as evaluate_finest_soft.
+void evaluate_finest_soft_fast(const WindowProblem& p, const CellView& cells,
+                               const FixView& fix, std::vector<double>* g0);
+
+// Bin-aligned hard / soft violation numerators. 2D only.
+void evaluate_hard_bin_fast(const WindowProblem& p, const CellView& cells,
+                            const FixView& fix, double* shard_num, double* sbin_num,
+                            const std::vector<double>& g0_soft);
+
 // Hierarchy: g_{j+1} = C_j g_j on the closed coarse family only.
 void apply_C(const WindowProblem& p, int fine_lv, const std::vector<double>& g_fine,
              std::vector<double>* g_coarse);
@@ -95,14 +104,23 @@ void accumulate_JT(const WindowProblem& p, const CellView& cells,
                    const std::vector<double>& b0, std::vector<double>* gx,
                    std::vector<double>* gy);
 
+// Same J^T as accumulate_JT, gather by cell support (a1-safe).
+void accumulate_JT_finest_gather(const WindowProblem& p, const CellView& cells,
+                                 const std::vector<double>& b0, std::vector<double>* gx,
+                                 std::vector<double>* gy);
+
 // Stage-2 toy ALM. Python must not implement residual/grad.
 struct AlmResult {
     int iters = 0;
     double R_prim = 0;
+    double S_hard = 0;
     double phr = 0;
     double wl = 0;
+    double seconds = 0;
     int stopped = 0;
+    int aborted = 0;
     std::string mode;
+    std::string note;
 };
 
 AlmResult run_alm_toy(const WindowProblem& p, std::vector<double>* x,

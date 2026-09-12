@@ -1,5 +1,6 @@
 #include "density_window_cpu.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -440,6 +441,62 @@ static void test_stage2_1d() {
           "modes recorded");
 }
 
+static void test_m3_fast_ops_match_naive() {
+    WindowProblem p;
+    build_problem(&p, 2, 0.0, 8.0, 0.0, 8.0, 2.0, 0.8, 0.0);
+    std::vector<double> x = {1.0, 3.2, 5.5};
+    std::vector<double> y = {1.5, 2.0, 4.1};
+    std::vector<double> w = {1.0, 1.2, 0.8};
+    std::vector<double> h = {1.0, 0.9, 1.1};
+    std::vector<int> macro(3, 0);
+    auto cells = cells_2d(x, y, w, h, &macro);
+    std::vector<double> g_naive;
+    std::vector<double> g_fast;
+    evaluate_finest_soft(p, cells, nofix(), &g_naive);
+    evaluate_finest_soft_fast(p, cells, nofix(), &g_fast);
+    CHECK(g_naive.size() == g_fast.size(), "M3 fast g0 size");
+    double e = 0;
+    for (size_t i = 0; i < g_naive.size(); ++i) {
+        e = std::max(e, std::fabs(g_naive[i] - g_fast[i]));
+    }
+    CHECK(e < 1e-12, "M3 fast finest residual matches naive");
+
+    std::vector<double> b = g_naive;
+    for (double& v : b) {
+        v = dw_relu(v);
+    }
+    std::vector<double> gx1;
+    std::vector<double> gy1;
+    std::vector<double> gx2;
+    std::vector<double> gy2;
+    accumulate_JT(p, cells, b, &gx1, &gy1);
+    accumulate_JT_finest_gather(p, cells, b, &gx2, &gy2);
+    CHECK(gx1.size() == gx2.size(), "M3 fast JT size");
+    double ex = 0;
+    double ey = 0;
+    for (size_t i = 0; i < gx1.size(); ++i) {
+        ex = std::max(ex, std::fabs(gx1[i] - gx2[i]));
+        ey = std::max(ey, std::fabs(gy1[i] - gy2[i]));
+    }
+    CHECK(ex < 1e-12, "M3 fast Jx matches naive");
+    CHECK(ey < 1e-12, "M3 fast Jy matches naive");
+
+    const double sdim = p.levels[0].s * p.levels[0].s;
+    double R = 0;
+    for (double g : g_fast) {
+        R = std::max(R, dw_relu(g) / sdim);
+    }
+    ResidualPack pack;
+    evaluate_hierarchy(p, cells, nofix(), &pack);
+    const Metrics m = compute_metrics(p, cells, nofix(), pack);
+    CHECK_NEAR(R, m.R_prim_fine, 1e-12, "M3 R_prim from fast g0 matches metrics");
+    double shard = 0;
+    double sbin = 0;
+    evaluate_hard_bin_fast(p, cells, nofix(), &shard, &sbin, g_fast);
+    const double A = (m.A_mov > 1e-30) ? m.A_mov : 1.0;
+    CHECK_NEAR(shard / A, m.S_hard, 1e-12, "M3 fast S_hard matches metrics");
+}
+
 static void test_stage2_2d() {
     WindowProblem p;
     build_problem(&p, 2, 0.0, 16.0, 0.0, 16.0, 2.0, 0.70, 0.0);
@@ -476,6 +533,7 @@ int run_all_density_window_tests() {
     test_csr_matches_apply();
     test_stage2_1d();
     test_stage2_2d();
+    test_m3_fast_ops_match_naive();
     std::printf("density_window selftest: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail;
 }

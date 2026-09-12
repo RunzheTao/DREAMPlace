@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <fstream>
+#include <new>
 #include <sstream>
 
 namespace dreamplace {
@@ -415,140 +416,6 @@ static void mark_macros(Layout* L, double s_min) {
     }
 }
 
-static void window_ix_range(double x, double ww, double lo, double s, double delta,
-                            int nx, int* i0, int* i1) {
-    // support of B̃ is [u-δ, u+s+δ]; overlap cell [x,x+w]
-    const double a = (x - lo - s - delta) / delta;
-    const double b = (x + ww - lo + delta) / delta;
-    *i0 = std::max(0, static_cast<int>(std::ceil(a - 1e-12)));
-    *i1 = std::min(nx - 1, static_cast<int>(std::floor(b - 1e-12)));
-}
-
-void evaluate_finest_soft_fast(const WindowProblem& p, const CellView& cells,
-                               const FixView& fix, std::vector<double>* g0) {
-    const ScaleLevel& L = p.levels[0];
-    g0->assign(static_cast<size_t>(L.nwin), 0.0);
-    std::vector<double> cap(static_cast<size_t>(L.nwin), 0.0);
-    const double s = L.s;
-    const double d = L.delta;
-    const double smin = p.s_min;
-    const double rt = p.rho_t;
-    for (int i = 0; i < L.nwin; ++i) {
-        double ux = 0;
-        double uy = 0;
-        window_origin_of(p, 0, i, &ux, &uy);
-        cap[static_cast<size_t>(i)] = soft_overlap_2d(
-            p.xl, p.xh - p.xl, p.yl, p.yh - p.yl, ux, uy, s, d);
-    }
-    auto scatter = [&](double x, double y, double ww, double hh, double wt, int into_d) {
-        int x0 = 0;
-        int x1 = 0;
-        int y0 = 0;
-        int y1 = 0;
-        window_ix_range(x, ww, p.xl, s, d, L.nx, &x0, &x1);
-        window_ix_range(y, hh, p.yl, s, d, L.ny, &y0, &y1);
-        for (int ix = x0; ix <= x1; ++ix) {
-            const double ux = window_origin(p.xl, ix, d);
-            const double Lx = soft_overlap_1d(x, ww, ux, s, d);
-            if (Lx == 0.0) {
-                continue;
-            }
-            for (int iy = y0; iy <= y1; ++iy) {
-                const double uy = window_origin(p.yl, iy, d);
-                const double ov = Lx * soft_overlap_1d(y, hh, uy, s, d);
-                const int idx = flat_index(ix, iy, L.nx, L.ny, 2);
-                if (into_d) {
-                    (*g0)[static_cast<size_t>(idx)] += wt * ov;
-                } else {
-                    cap[static_cast<size_t>(idx)] -= ov;
-                }
-            }
-        }
-    };
-    for (int i = 0; i < fix.n; ++i) {
-        scatter(fix.x[i], fix.y[i], fix.w[i], fix.h[i], 1.0, 0);
-    }
-    for (int i = 0; i < cells.n; ++i) {
-        const double wt =
-            cell_density_weight(cells.w[i], cells.h[i], smin, rt, cells.macro ? cells.macro[i] : 0);
-        scatter(cells.x[i], cells.y[i], cells.w[i], cells.h[i], wt, 1);
-    }
-    for (int i = 0; i < L.nwin; ++i) {
-        (*g0)[static_cast<size_t>(i)] -=
-            rt * dw_max(cap[static_cast<size_t>(i)], 0.0);
-    }
-}
-
-void evaluate_hard_bin_fast(const WindowProblem& p, const CellView& cells,
-                            const FixView& fix, double* shard_num, double* sbin_num,
-                            const std::vector<double>& g0_soft) {
-    const ScaleLevel& L0 = p.levels[0];
-    const double s = p.s_min;
-    const int stride = static_cast<int>(std::lround(s / L0.delta));
-    *shard_num = 0;
-    *sbin_num = 0;
-    if (stride <= 0) {
-        return;
-    }
-    const int nbx = (L0.nx + stride - 1) / stride;
-    const int nby = (L0.ny + stride - 1) / stride;
-    const int nbin = nbx * nby;
-    std::vector<double> D(static_cast<size_t>(nbin), 0.0);
-    std::vector<double> cap(static_cast<size_t>(nbin), 0.0);
-    auto bin_range = [&](double x, double ww, double lo, int nb, int* i0, int* i1) {
-        *i0 = std::max(0, static_cast<int>(std::floor((x - lo) / s)));
-        *i1 = std::min(nb - 1, static_cast<int>(std::floor((x + ww - lo - 1e-15) / s)));
-    };
-    auto scatter_h = [&](double x, double y, double ww, double hh, double wt, int into_d) {
-        int x0 = 0;
-        int x1 = 0;
-        int y0 = 0;
-        int y1 = 0;
-        bin_range(x, ww, p.xl, nbx, &x0, &x1);
-        bin_range(y, hh, p.yl, nby, &y0, &y1);
-        for (int ix = x0; ix <= x1; ++ix) {
-            const double ux = p.xl + static_cast<double>(ix) * s;
-            for (int iy = y0; iy <= y1; ++iy) {
-                const double uy = p.yl + static_cast<double>(iy) * s;
-                const double ov = hard_overlap_2d(x, ww, y, hh, ux, uy, s);
-                const int idx = ix * nby + iy;
-                if (into_d) {
-                    D[static_cast<size_t>(idx)] += wt * ov;
-                } else {
-                    cap[static_cast<size_t>(idx)] += ov;
-                }
-            }
-        }
-    };
-    for (int i = 0; i < fix.n; ++i) {
-        scatter_h(fix.x[i], fix.y[i], fix.w[i], fix.h[i], 1.0, 0);
-    }
-    for (int i = 0; i < cells.n; ++i) {
-        const double wt = cell_density_weight(cells.w[i], cells.h[i], p.s_min, p.rho_t,
-                                              cells.macro ? cells.macro[i] : 0);
-        scatter_h(cells.x[i], cells.y[i], cells.w[i], cells.h[i], wt, 1);
-    }
-    for (int ix = 0; ix < nbx; ++ix) {
-        for (int iy = 0; iy < nby; ++iy) {
-            const double ux = p.xl + static_cast<double>(ix) * s;
-            const double uy = p.yl + static_cast<double>(iy) * s;
-            if (!window_inside(ux, s, p.xl, p.xh) || !window_inside(uy, s, p.yl, p.yh)) {
-                continue;
-            }
-            const int b = ix * nby + iy;
-            const double capb = dw_max(s * s - cap[static_cast<size_t>(b)], 0.0);
-            const double gh = D[static_cast<size_t>(b)] - p.rho_t * capb;
-            *shard_num += dw_relu(gh);
-            const int fix_ix = ix * stride;
-            const int fix_iy = iy * stride;
-            if (fix_ix < L0.nx && fix_iy < L0.ny && !g0_soft.empty()) {
-                const int idx = flat_index(fix_ix, fix_iy, L0.nx, L0.ny, 2);
-                *sbin_num += dw_relu(g0_soft[static_cast<size_t>(idx)]);
-            }
-        }
-    }
-}
-
 EvalReport evaluate_layout(const Layout& L_in, int num_bins, double rho_t,
                            int ignore_net_degree, int with_hierarchy) {
     Layout L = L_in;
@@ -684,19 +551,293 @@ static Metrics layout_metrics(const WindowProblem& p, Layout* L) {
     return compute_metrics(p, v.cells, v.fix, pack);
 }
 
-AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, const AlmKnobs& k) {
-    const double s_min = (L->xh - L->xl) / static_cast<double>(num_bins);
-    mark_macros(L, s_min);
-    WindowProblem p;
-    build_problem(&p, 2, L->xl, L->xh, L->yl, L->yh, s_min, rho_t, 0.0);
-    if (!k.multi_scale && p.nscale > 1) {
-        p.nscale = 1;
+static double rprim_from_g0(const WindowProblem& p, const std::vector<double>& g0) {
+    const double s = p.levels[0].s;
+    const double sdim = (p.dim == 1) ? s : s * s;
+    double R = 0;
+    for (double g : g0) {
+        R = std::max(R, dw_relu(g) / sdim);
+    }
+    return R;
+}
+
+static void apply_layout_init(Layout* L, const AlmKnobs& k) {
+    if (k.keep_init) {
+        return;
     }
     if (k.pile) {
         pile_init(L);
     } else {
         spread_init(L);
     }
+}
+
+static void phr_finest_fast(const WindowProblem& p, const CellView& cells, const FixView& fix,
+                            const std::vector<double>& nu0, double sigma0, GradPack* out,
+                            std::vector<double>* g0) {
+    evaluate_finest_soft_fast(p, cells, fix, g0);
+    const double sigma = sigma_of_level(p, 0, sigma0);
+    const double wmu = measure_weight<double>(p, 0);
+    std::vector<double> b0(g0->size(), 0.0);
+    out->phr = 0;
+    for (size_t i = 0; i < g0->size(); ++i) {
+        const double nu_i = (i < nu0.size()) ? nu0[i] : 0.0;
+        const double act = dw_relu(nu_i + sigma * (*g0)[i]);
+        b0[i] = wmu * act;
+        out->phr += wmu * (act * act - nu_i * nu_i) / (2.0 * sigma);
+    }
+    accumulate_JT_finest_gather(p, cells, b0, &out->gx, &out->gy);
+}
+
+static void fill_hard_metrics(const WindowProblem& p, Layout* L, const std::vector<double>& g0,
+                              Metrics* m) {
+    SplitViews v;
+    split_movable_fixed(*L, &v);
+    m->A_mov = movable_area(p, v.cells.w, v.cells.h, v.cells.n);
+    m->n_finest = p.levels[0].nwin;
+    m->n_admitted = p.levels[0].nwin;
+    m->R_prim = rprim_from_g0(p, g0);
+    m->R_prim_fine = m->R_prim;
+    m->S_max = m->R_prim;
+    double shard = 0;
+    double sbin = 0;
+    evaluate_hard_bin_fast(p, v.cells, v.fix, &shard, &sbin, g0);
+    const double A = (m->A_mov > 1e-30) ? m->A_mov : 1.0;
+    m->S_hard = shard / A;
+    m->S_bin = sbin / A;
+}
+
+static AlmResult run_alm_hpwl_fast(Layout* L, WindowProblem& p, double s_min, const AlmKnobs& k) {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto elapsed = [&]() {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    };
+    AlmResult r;
+    r.mode = "single-hpwl-fast";
+    p.nscale = 1;
+    apply_layout_init(L, k);
+    const long nwin = static_cast<long>(p.levels[0].nwin);
+    if (nwin > 20000000L) {
+        r.aborted = 1;
+        r.note = "nwin_too_large";
+        r.seconds = elapsed();
+        return r;
+    }
+    std::vector<double> nu0;
+    try {
+        nu0.assign(static_cast<size_t>(p.levels[0].nwin), 0.0);
+    } catch (const std::bad_alloc&) {
+        r.aborted = 1;
+        r.note = "oom";
+        r.seconds = elapsed();
+        return r;
+    }
+    double sigma0 = k.sigma0;
+    double step_frac = k.step_frac;
+    int stall = 0;
+    double prev_R = 1e300;
+    if (k.verbose) {
+        std::printf("  fast Jacobi n_movable=%d n_finest=%ld single-scale keep_init=%d\n",
+                    L->n_movable, nwin, k.keep_init);
+    }
+    for (int outer = 0; outer < k.max_outer; ++outer) {
+        if (k.time_limit_sec > 0 && elapsed() > k.time_limit_sec) {
+            r.aborted = 1;
+            r.note = "time_limit";
+            r.iters = outer;
+            r.seconds = elapsed();
+            return r;
+        }
+        SplitViews v;
+        split_movable_fixed(*L, &v);
+        std::vector<double> g0;
+        const auto te0 = std::chrono::steady_clock::now();
+        try {
+            evaluate_finest_soft_fast(p, v.cells, v.fix, &g0);
+        } catch (const std::bad_alloc&) {
+            r.aborted = 1;
+            r.note = "oom";
+            r.iters = outer;
+            r.seconds = elapsed();
+            return r;
+        }
+        const double te = std::chrono::duration<double>(
+                              std::chrono::steady_clock::now() - te0)
+                              .count();
+        if (outer == 0 && te > 60.0) {
+            r.aborted = 1;
+            r.note = "eval_too_slow";
+            r.iters = 0;
+            r.seconds = elapsed();
+            Metrics met;
+            fill_hard_metrics(p, L, g0, &met);
+            r.R_prim = met.R_prim;
+            r.S_hard = met.S_hard;
+            r.wl = hpwl_of(*L, k.ignore_net_degree);
+            return r;
+        }
+        Metrics met;
+        fill_hard_metrics(p, L, g0, &met);
+        r.R_prim = met.R_prim;
+        r.S_hard = met.S_hard;
+        r.iters = outer;
+        r.wl = hpwl_of(*L, k.ignore_net_degree);
+        r.seconds = elapsed();
+        if (k.verbose) {
+            std::printf("  alm-fast outer=%d R_prim=%.4e S_hard=%.4e HPWL=%.4g "
+                        "sigma0=%.3g step=%.3g t=%.1fs\n",
+                        outer, met.R_prim, met.S_hard, r.wl, sigma0, step_frac, r.seconds);
+            std::fflush(stdout);
+        }
+        if (met.R_prim <= k.stop) {
+            r.stopped = 1;
+            r.note = "R_prim";
+            return r;
+        }
+        if (met.R_prim > 0.98 * prev_R) {
+            ++stall;
+            if (stall >= 3) {
+                sigma0 *= 1.8;
+                stall = 0;
+            }
+        } else {
+            stall = 0;
+        }
+        prev_R = met.R_prim;
+
+        const auto t_outer0 = std::chrono::steady_clock::now();
+        bool any_step = false;
+        for (int inner = 0; inner < k.inner_steps; ++inner) {
+            split_movable_fixed(*L, &v);
+            GradPack gp;
+            phr_finest_fast(p, v.cells, v.fix, nu0, sigma0, &gp, &g0);
+            const double R0 = rprim_from_g0(p, g0);
+            std::vector<double> gwl_x;
+            std::vector<double> gwl_y;
+            double wl = 0;
+            hpwl_subgrad(*L, L->x, L->y, k.ignore_net_degree, &gwl_x, &gwl_y, &wl);
+            std::vector<double> gden_x(static_cast<size_t>(L->n_node), 0.0);
+            std::vector<double> gden_y(static_cast<size_t>(L->n_node), 0.0);
+            int mi = 0;
+            for (int t = 0; t < L->n_node; ++t) {
+                if (L->is_fixed[static_cast<size_t>(t)]) {
+                    continue;
+                }
+                gden_x[static_cast<size_t>(t)] = gp.gx[static_cast<size_t>(mi)];
+                gden_y[static_cast<size_t>(t)] = gp.gy[static_cast<size_t>(mi)];
+                ++mi;
+            }
+            const double den_rms = rms_movable(*L, gden_x, gden_y);
+            const double wl_rms = rms_movable(*L, gwl_x, gwl_y);
+            const double damp = (R0 > 1e-3) ? k.wl_damp_when_viol : 1.0;
+            const double wscale = k.wl_weight * damp * den_rms / (wl_rms + 1e-12);
+            std::vector<double> dx(static_cast<size_t>(L->n_node), 0.0);
+            std::vector<double> dy(static_cast<size_t>(L->n_node), 0.0);
+            double gmax = 0;
+            for (int t = 0; t < L->n_node; ++t) {
+                if (L->is_fixed[static_cast<size_t>(t)]) {
+                    continue;
+                }
+                dx[static_cast<size_t>(t)] =
+                    gden_x[static_cast<size_t>(t)] + wscale * gwl_x[static_cast<size_t>(t)];
+                dy[static_cast<size_t>(t)] =
+                    gden_y[static_cast<size_t>(t)] + wscale * gwl_y[static_cast<size_t>(t)];
+                gmax = std::max(gmax, std::hypot(dx[static_cast<size_t>(t)],
+                                                 dy[static_cast<size_t>(t)]));
+            }
+            if (gmax < 1e-16) {
+                break;
+            }
+            const double alpha0 = step_frac * s_min / gmax;
+            const std::vector<double> x0 = L->x;
+            const std::vector<double> y0 = L->y;
+            bool took = false;
+            const double factors[5] = {1.0, 0.5, 0.25, 0.1, 0.05};
+            for (double fac : factors) {
+                for (int t = 0; t < L->n_node; ++t) {
+                    if (L->is_fixed[static_cast<size_t>(t)]) {
+                        continue;
+                    }
+                    L->x[static_cast<size_t>(t)] =
+                        x0[static_cast<size_t>(t)] - fac * alpha0 * dx[static_cast<size_t>(t)];
+                    L->y[static_cast<size_t>(t)] =
+                        y0[static_cast<size_t>(t)] - fac * alpha0 * dy[static_cast<size_t>(t)];
+                }
+                project_layout_box(L);
+                split_movable_fixed(*L, &v);
+                evaluate_finest_soft_fast(p, v.cells, v.fix, &g0);
+                const double R1 = rprim_from_g0(p, g0);
+                if (R1 <= R0 * (1.0 + 1e-8)) {
+                    took = true;
+                    any_step = true;
+                    break;
+                }
+            }
+            if (!took) {
+                L->x = x0;
+                L->y = y0;
+                break;
+            }
+        }
+        if (!any_step) {
+            step_frac *= 0.5;
+            if (step_frac < 1e-5) {
+                r.note = "step_collapsed";
+                r.seconds = elapsed();
+                return r;
+            }
+        }
+        const double outer_dt =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_outer0)
+                .count();
+        if (outer == 0 && k.outer_watchdog_sec > 0 && outer_dt > k.outer_watchdog_sec &&
+            L->n_movable > 5000) {
+            r.aborted = 1;
+            r.note = "outer_watchdog";
+            r.seconds = elapsed();
+            return r;
+        }
+
+        split_movable_fixed(*L, &v);
+        evaluate_finest_soft_fast(p, v.cells, v.fix, &g0);
+        const double sigma = sigma_of_level(p, 0, sigma0);
+        const double nu_max = 1e6;
+        for (int i = 0; i < p.levels[0].nwin; ++i) {
+            double val = nu0[static_cast<size_t>(i)] + sigma * g0[static_cast<size_t>(i)];
+            nu0[static_cast<size_t>(i)] = std::min(dw_relu(val), nu_max);
+        }
+    }
+    SplitViews v;
+    split_movable_fixed(*L, &v);
+    std::vector<double> g0;
+    evaluate_finest_soft_fast(p, v.cells, v.fix, &g0);
+    Metrics last;
+    fill_hard_metrics(p, L, g0, &last);
+    r.R_prim = last.R_prim;
+    r.S_hard = last.S_hard;
+    r.iters = k.max_outer;
+    r.wl = hpwl_of(*L, k.ignore_net_degree);
+    r.seconds = elapsed();
+    if (r.note.empty()) {
+        r.note = "max_outer";
+    }
+    return r;
+}
+
+AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, const AlmKnobs& k) {
+    const double s_min = (L->xh - L->xl) / static_cast<double>(num_bins);
+    mark_macros(L, s_min);
+    WindowProblem p;
+    build_problem(&p, 2, L->xl, L->xh, L->yl, L->yh, s_min, rho_t, 0.0);
+    const bool large = (L->n_movable > 2000) || (p.levels[0].nwin > 200000);
+    const bool use_fast = (k.force_fast == 1) || (k.force_fast != 0 && large);
+    if (use_fast) {
+        return run_alm_hpwl_fast(L, p, s_min, k);
+    }
+    if (!k.multi_scale && p.nscale > 1) {
+        p.nscale = 1;
+    }
+    apply_layout_init(L, k);
     std::vector<int> mov;
     mov.reserve(static_cast<size_t>(L->n_movable));
     for (int i = 0; i < L->n_node; ++i) {

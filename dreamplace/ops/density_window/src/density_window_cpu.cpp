@@ -24,6 +24,15 @@ static void resize_level(const WindowProblem& p, int lv, std::vector<double>* g)
     g->assign(static_cast<size_t>(p.levels[lv].nwin), 0.0);
 }
 
+// Support of B̃ is [u-δ, u+s+δ]; overlap cell [x, x+w]. Finest step = δ.
+static void window_support_range(double x, double ww, double lo, double s, double delta,
+                                 int nx, int* i0, int* i1) {
+    const double a = (x - lo - s - delta) / delta;
+    const double b = (x + ww - lo + delta) / delta;
+    *i0 = std::max(0, static_cast<int>(std::ceil(a - 1e-12)));
+    *i1 = std::min(nx - 1, static_cast<int>(std::floor(b - 1e-12)));
+}
+
 void evaluate_finest_soft(const WindowProblem& p, const CellView& cells,
                           const FixView& fix, std::vector<double>* g0) {
     resize_level(p, 0, g0);
@@ -49,6 +58,169 @@ void evaluate_finest_hard(const WindowProblem& p, const CellView& cells,
         (*g0)[static_cast<size_t>(i)] = residual_hard(
             p, 0, ux, uy, cells.x, cells.y, cells.w, cells.h, cells.macro, cells.n,
             fix.x, fix.y, fix.w, fix.h, fix.n);
+    }
+}
+
+void evaluate_finest_soft_fast(const WindowProblem& p, const CellView& cells,
+                               const FixView& fix, std::vector<double>* g0) {
+    const ScaleLevel& L = p.levels[0];
+    g0->assign(static_cast<size_t>(L.nwin), 0.0);
+    std::vector<double> cap(static_cast<size_t>(L.nwin), 0.0);
+    const double s = L.s;
+    const double d = L.delta;
+    const double smin = p.s_min;
+    const double rt = p.rho_t;
+    if (p.dim == 1) {
+        for (int i = 0; i < L.nwin; ++i) {
+            const double ux = window_origin(p.xl, i, d);
+            cap[static_cast<size_t>(i)] =
+                soft_overlap_1d(p.xl, p.xh - p.xl, ux, s, d);
+        }
+        auto scatter1 = [&](double x, double ww, double wt, int into_d) {
+            int x0 = 0;
+            int x1 = 0;
+            window_support_range(x, ww, p.xl, s, d, L.nx, &x0, &x1);
+            for (int ix = x0; ix <= x1; ++ix) {
+                const double ux = window_origin(p.xl, ix, d);
+                const double ov = soft_overlap_1d(x, ww, ux, s, d);
+                if (into_d) {
+                    (*g0)[static_cast<size_t>(ix)] += wt * ov;
+                } else {
+                    cap[static_cast<size_t>(ix)] -= ov;
+                }
+            }
+        };
+        for (int i = 0; i < fix.n; ++i) {
+            scatter1(fix.x[i], fix.w[i], 1.0, 0);
+        }
+        for (int i = 0; i < cells.n; ++i) {
+            const double wt = cell_density_weight(
+                cells.w[i], cells.h ? cells.h[i] : 1.0, smin, rt,
+                cells.macro ? cells.macro[i] : 0);
+            scatter1(cells.x[i], cells.w[i], wt, 1);
+        }
+        for (int i = 0; i < L.nwin; ++i) {
+            (*g0)[static_cast<size_t>(i)] -=
+                rt * dw_max(cap[static_cast<size_t>(i)], 0.0);
+        }
+        return;
+    }
+    for (int i = 0; i < L.nwin; ++i) {
+        double ux = 0;
+        double uy = 0;
+        window_origin_of(p, 0, i, &ux, &uy);
+        cap[static_cast<size_t>(i)] = soft_overlap_2d(
+            p.xl, p.xh - p.xl, p.yl, p.yh - p.yl, ux, uy, s, d);
+    }
+    auto scatter = [&](double x, double y, double ww, double hh, double wt, int into_d) {
+        int x0 = 0;
+        int x1 = 0;
+        int y0 = 0;
+        int y1 = 0;
+        window_support_range(x, ww, p.xl, s, d, L.nx, &x0, &x1);
+        window_support_range(y, hh, p.yl, s, d, L.ny, &y0, &y1);
+        for (int ix = x0; ix <= x1; ++ix) {
+            const double ux = window_origin(p.xl, ix, d);
+            const double Lx = soft_overlap_1d(x, ww, ux, s, d);
+            if (Lx == 0.0) {
+                continue;
+            }
+            for (int iy = y0; iy <= y1; ++iy) {
+                const double uy = window_origin(p.yl, iy, d);
+                const double ov = Lx * soft_overlap_1d(y, hh, uy, s, d);
+                const int idx = flat_index(ix, iy, L.nx, L.ny, 2);
+                if (into_d) {
+                    (*g0)[static_cast<size_t>(idx)] += wt * ov;
+                } else {
+                    cap[static_cast<size_t>(idx)] -= ov;
+                }
+            }
+        }
+    };
+    for (int i = 0; i < fix.n; ++i) {
+        scatter(fix.x[i], fix.y[i], fix.w[i], fix.h[i], 1.0, 0);
+    }
+    for (int i = 0; i < cells.n; ++i) {
+        const double wt =
+            cell_density_weight(cells.w[i], cells.h[i], smin, rt, cells.macro ? cells.macro[i] : 0);
+        scatter(cells.x[i], cells.y[i], cells.w[i], cells.h[i], wt, 1);
+    }
+    for (int i = 0; i < L.nwin; ++i) {
+        (*g0)[static_cast<size_t>(i)] -=
+            rt * dw_max(cap[static_cast<size_t>(i)], 0.0);
+    }
+}
+
+void evaluate_hard_bin_fast(const WindowProblem& p, const CellView& cells,
+                            const FixView& fix, double* shard_num, double* sbin_num,
+                            const std::vector<double>& g0_soft) {
+    *shard_num = 0;
+    *sbin_num = 0;
+    if (p.dim != 2) {
+        return;
+    }
+    const ScaleLevel& L0 = p.levels[0];
+    const double s = p.s_min;
+    const int stride = static_cast<int>(std::lround(s / L0.delta));
+    if (stride <= 0) {
+        return;
+    }
+    const int nbx = (L0.nx + stride - 1) / stride;
+    const int nby = (L0.ny + stride - 1) / stride;
+    const int nbin = nbx * nby;
+    std::vector<double> D(static_cast<size_t>(nbin), 0.0);
+    std::vector<double> cap(static_cast<size_t>(nbin), 0.0);
+    auto bin_range = [&](double x, double ww, double lo, int nb, int* i0, int* i1) {
+        *i0 = std::max(0, static_cast<int>(std::floor((x - lo) / s)));
+        *i1 = std::min(nb - 1, static_cast<int>(std::floor((x + ww - lo - 1e-15) / s)));
+    };
+    auto scatter_h = [&](double x, double y, double ww, double hh, double wt, int into_d) {
+        int x0 = 0;
+        int x1 = 0;
+        int y0 = 0;
+        int y1 = 0;
+        bin_range(x, ww, p.xl, nbx, &x0, &x1);
+        bin_range(y, hh, p.yl, nby, &y0, &y1);
+        for (int ix = x0; ix <= x1; ++ix) {
+            const double ux = p.xl + static_cast<double>(ix) * s;
+            for (int iy = y0; iy <= y1; ++iy) {
+                const double uy = p.yl + static_cast<double>(iy) * s;
+                const double ov = hard_overlap_2d(x, ww, y, hh, ux, uy, s);
+                const int idx = ix * nby + iy;
+                if (into_d) {
+                    D[static_cast<size_t>(idx)] += wt * ov;
+                } else {
+                    cap[static_cast<size_t>(idx)] += ov;
+                }
+            }
+        }
+    };
+    for (int i = 0; i < fix.n; ++i) {
+        scatter_h(fix.x[i], fix.y[i], fix.w[i], fix.h[i], 1.0, 0);
+    }
+    for (int i = 0; i < cells.n; ++i) {
+        const double wt = cell_density_weight(cells.w[i], cells.h[i], p.s_min, p.rho_t,
+                                              cells.macro ? cells.macro[i] : 0);
+        scatter_h(cells.x[i], cells.y[i], cells.w[i], cells.h[i], wt, 1);
+    }
+    for (int ix = 0; ix < nbx; ++ix) {
+        for (int iy = 0; iy < nby; ++iy) {
+            const double ux = p.xl + static_cast<double>(ix) * s;
+            const double uy = p.yl + static_cast<double>(iy) * s;
+            if (!window_inside(ux, s, p.xl, p.xh) || !window_inside(uy, s, p.yl, p.yh)) {
+                continue;
+            }
+            const int b = ix * nby + iy;
+            const double capb = dw_max(s * s - cap[static_cast<size_t>(b)], 0.0);
+            const double gh = D[static_cast<size_t>(b)] - p.rho_t * capb;
+            *shard_num += dw_relu(gh);
+            const int fix_ix = ix * stride;
+            const int fix_iy = iy * stride;
+            if (fix_ix < L0.nx && fix_iy < L0.ny && !g0_soft.empty()) {
+                const int idx = flat_index(fix_ix, fix_iy, L0.nx, L0.ny, 2);
+                *sbin_num += dw_relu(g0_soft[static_cast<size_t>(idx)]);
+            }
+        }
     }
 }
 
@@ -313,6 +485,74 @@ void accumulate_JT(const WindowProblem& p, const CellView& cells,
                 (*gy)[static_cast<size_t>(c)] += bi * wt * Lx * dLy;
             }
         }
+    }
+}
+
+void accumulate_JT_finest_gather(const WindowProblem& p, const CellView& cells,
+                                 const std::vector<double>& b0, std::vector<double>* gx,
+                                 std::vector<double>* gy) {
+    gx->assign(static_cast<size_t>(cells.n), 0.0);
+    if (p.dim == 2) {
+        gy->assign(static_cast<size_t>(cells.n), 0.0);
+    } else {
+        gy->clear();
+    }
+    const ScaleLevel& L = p.levels[0];
+    if (static_cast<int>(b0.size()) < L.nwin) {
+        return;
+    }
+    const double s = L.s;
+    const double d = L.delta;
+    const double smin = p.s_min;
+    const double rt = p.rho_t;
+    for (int c = 0; c < cells.n; ++c) {
+        const double ww = cells.w[c];
+        const double hh = (cells.h && p.dim == 2) ? cells.h[c] : 1.0;
+        const double wt = cell_density_weight(ww, hh, smin, rt,
+                                              cells.macro ? cells.macro[c] : 0);
+        if (p.dim == 1) {
+            int x0 = 0;
+            int x1 = 0;
+            window_support_range(cells.x[c], ww, p.xl, s, d, L.nx, &x0, &x1);
+            double accx = 0;
+            for (int ix = x0; ix <= x1; ++ix) {
+                const double bi = b0[static_cast<size_t>(ix)];
+                if (bi == 0.0) {
+                    continue;
+                }
+                const double ux = window_origin(p.xl, ix, d);
+                accx += bi * wt * d_soft_overlap_dx(cells.x[c], ww, ux, s, d);
+            }
+            (*gx)[static_cast<size_t>(c)] = accx;
+            continue;
+        }
+        int x0 = 0;
+        int x1 = 0;
+        int y0 = 0;
+        int y1 = 0;
+        window_support_range(cells.x[c], ww, p.xl, s, d, L.nx, &x0, &x1);
+        window_support_range(cells.y[c], hh, p.yl, s, d, L.ny, &y0, &y1);
+        double accx = 0;
+        double accy = 0;
+        for (int ix = x0; ix <= x1; ++ix) {
+            const double ux = window_origin(p.xl, ix, d);
+            const double Lx = soft_overlap_1d(cells.x[c], ww, ux, s, d);
+            const double dLx = d_soft_overlap_dx(cells.x[c], ww, ux, s, d);
+            for (int iy = y0; iy <= y1; ++iy) {
+                const int idx = flat_index(ix, iy, L.nx, L.ny, 2);
+                const double bi = b0[static_cast<size_t>(idx)];
+                if (bi == 0.0) {
+                    continue;
+                }
+                const double uy = window_origin(p.yl, iy, d);
+                const double Ly = soft_overlap_1d(cells.y[c], hh, uy, s, d);
+                const double dLy = d_soft_overlap_dx(cells.y[c], hh, uy, s, d);
+                accx += bi * wt * dLx * Ly;
+                accy += bi * wt * Lx * dLy;
+            }
+        }
+        (*gx)[static_cast<size_t>(c)] = accx;
+        (*gy)[static_cast<size_t>(c)] = accy;
     }
 }
 
