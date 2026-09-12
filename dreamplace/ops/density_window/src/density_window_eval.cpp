@@ -88,6 +88,11 @@ int main(int argc, char** argv) {
                          L.n_movable);
             return 3;
         }
+        AlmKnobs knobs;
+        knobs.multi_scale = multi;
+        knobs.ignore_net_degree = ignore;
+        knobs.pile = pile;
+        knobs.verbose = 1;
         if (pile) {
             pile_init(&L);
         } else {
@@ -96,10 +101,14 @@ int main(int argc, char** argv) {
         EvalReport before = evaluate_layout(L, bins, rho_t, ignore, 1);
         before.label = label + "/before";
         print_report(before);
-        AlmResult a = run_alm_hpwl(&L, bins, rho_t, 8.0, multi, 120, 12, 0.35,
-                                   ignore, 0.05, pile);
+        AlmResult a = run_alm_hpwl(&L, bins, rho_t, knobs);
         std::printf("solve mode=%s iters=%d stopped=%d R_prim=%.6e HPWL=%.6e\n",
                     a.mode.c_str(), a.iters, a.stopped, a.R_prim, a.wl);
+        std::printf("knobs sigma0=%.3g step_frac=%.3g wl_weight=%.3g wl_damp=%.3g "
+                    "stop=%.1e max_outer=%d inner=%d\n",
+                    knobs.sigma0, knobs.step_frac, knobs.wl_weight,
+                    knobs.wl_damp_when_viol, knobs.stop, knobs.max_outer,
+                    knobs.inner_steps);
         EvalReport after = evaluate_layout(L, bins, rho_t, ignore, 1);
         after.label = label + "/after";
         print_report(after);

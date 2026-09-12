@@ -1,9 +1,9 @@
 #include "density_window_io.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <sstream>
 
@@ -657,69 +657,175 @@ void pile_init(Layout* L) {
     project_layout_box(L);
 }
 
-AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, double sigma0,
-                       int multi_scale, int max_outer, int inner_steps,
-                       double step0, int ignore_net_degree, double wl_weight,
-                       int pile) {
+static double rms_movable(const Layout& L, const std::vector<double>& gx,
+                          const std::vector<double>& gy) {
+    double s = 0;
+    int n = 0;
+    for (int i = 0; i < L.n_node; ++i) {
+        if (L.is_fixed[static_cast<size_t>(i)]) {
+            continue;
+        }
+        const double ax = gx[static_cast<size_t>(i)];
+        const double ay = gy[static_cast<size_t>(i)];
+        s += ax * ax + ay * ay;
+        ++n;
+    }
+    if (n == 0) {
+        return 0;
+    }
+    return std::sqrt(s / static_cast<double>(n));
+}
+
+static Metrics layout_metrics(const WindowProblem& p, Layout* L) {
+    SplitViews v;
+    split_movable_fixed(*L, &v);
+    ResidualPack pack;
+    evaluate_hierarchy(p, v.cells, v.fix, &pack);
+    return compute_metrics(p, v.cells, v.fix, pack);
+}
+
+AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, const AlmKnobs& k) {
     const double s_min = (L->xh - L->xl) / static_cast<double>(num_bins);
     mark_macros(L, s_min);
     WindowProblem p;
     build_problem(&p, 2, L->xl, L->xh, L->yl, L->yh, s_min, rho_t, 0.0);
-    if (!multi_scale && p.nscale > 1) {
+    if (!k.multi_scale && p.nscale > 1) {
         p.nscale = 1;
     }
-    if (pile) {
+    if (k.pile) {
         pile_init(L);
     } else {
         spread_init(L);
     }
+    std::vector<int> mov;
+    mov.reserve(static_cast<size_t>(L->n_movable));
+    for (int i = 0; i < L->n_node; ++i) {
+        if (!L->is_fixed[static_cast<size_t>(i)]) {
+            mov.push_back(i);
+        }
+    }
+    std::sort(mov.begin(), mov.end(), [&](int a, int b) {
+        return L->w[static_cast<size_t>(a)] * L->h[static_cast<size_t>(a)] >
+               L->w[static_cast<size_t>(b)] * L->h[static_cast<size_t>(b)];
+    });
+
     std::vector<std::vector<double>> nu(static_cast<size_t>(p.nscale));
     for (int j = 0; j < p.nscale; ++j) {
         nu[static_cast<size_t>(j)].assign(static_cast<size_t>(p.levels[j].nwin), 0.0);
     }
+    double sigma0 = k.sigma0;
+    int stall = 0;
+    double prev_R = 1e300;
     AlmResult r;
-    r.mode = multi_scale ? "multi-hpwl" : "single-hpwl";
-    for (int outer = 0; outer < max_outer; ++outer) {
-        SplitViews v;
-        split_movable_fixed(*L, &v);
-        ResidualPack pack;
-        evaluate_hierarchy(p, v.cells, v.fix, &pack);
-        Metrics met = compute_metrics(p, v.cells, v.fix, pack);
+    r.mode = k.multi_scale ? "multi-hpwl" : "single-hpwl";
+    for (int outer = 0; outer < k.max_outer; ++outer) {
+        Metrics met = layout_metrics(p, L);
         r.R_prim = met.R_prim;
         r.iters = outer;
-        r.wl = hpwl_of(*L, ignore_net_degree);
-        if (met.R_prim <= 1e-8) {
+        r.wl = hpwl_of(*L, k.ignore_net_degree);
+        if (k.verbose && (outer < 8 || outer % 10 == 0)) {
+            std::printf("  alm outer=%d R_prim=%.4e S_hard=%.4e HPWL=%.4g sigma0=%.3g\n",
+                        outer, met.R_prim, met.S_hard, r.wl, sigma0);
+        }
+        if (met.R_prim <= k.stop) {
             r.stopped = 1;
             return r;
         }
-        for (int inner = 0; inner < inner_steps; ++inner) {
-            split_movable_fixed(*L, &v);
-            GradPack gp;
-            ResidualPack pk;
-            phr_value_and_grad(p, v.cells, v.fix, nu, sigma0, &gp, &pk);
-            std::vector<double> gx;
-            std::vector<double> gy;
-            double wl = 0;
-            hpwl_subgrad(*L, L->x, L->y, ignore_net_degree, &gx, &gy, &wl);
-            std::vector<double> actmax;
-            act_true_max_per_cell(p, v.cells, pk, nu, sigma0, &actmax);
-            int mi = 0;
-            for (int i = 0; i < L->n_node; ++i) {
-                if (L->is_fixed[static_cast<size_t>(i)]) {
+        if (met.R_prim > 0.98 * prev_R) {
+            ++stall;
+            if (stall >= 5) {
+                sigma0 *= 1.8;
+                stall = 0;
+            }
+        } else {
+            stall = 0;
+        }
+        prev_R = met.R_prim;
+
+        for (int inner = 0; inner < k.inner_steps; ++inner) {
+            // Gauss–Seidel: refresh grads after each cell so a stack can peel.
+            for (int id : mov) {
+                SplitViews v;
+                split_movable_fixed(*L, &v);
+                GradPack gp;
+                ResidualPack pk;
+                phr_value_and_grad(p, v.cells, v.fix, nu, sigma0, &gp, &pk);
+                std::vector<double> gwl_x;
+                std::vector<double> gwl_y;
+                double wl = 0;
+                hpwl_subgrad(*L, L->x, L->y, k.ignore_net_degree, &gwl_x, &gwl_y, &wl);
+                std::vector<double> actmax;
+                act_true_max_per_cell(p, v.cells, pk, nu, sigma0, &actmax);
+                std::vector<double> gden_x(static_cast<size_t>(L->n_node), 0.0);
+                std::vector<double> gden_y(static_cast<size_t>(L->n_node), 0.0);
+                int mi = 0;
+                for (int t = 0; t < L->n_node; ++t) {
+                    if (L->is_fixed[static_cast<size_t>(t)]) {
+                        continue;
+                    }
+                    gden_x[static_cast<size_t>(t)] = gp.gx[static_cast<size_t>(mi)];
+                    gden_y[static_cast<size_t>(t)] = gp.gy[static_cast<size_t>(mi)];
+                    ++mi;
+                }
+                const double den_rms = rms_movable(*L, gden_x, gden_y);
+                const double wl_rms = rms_movable(*L, gwl_x, gwl_y);
+                const double damp = (met.R_prim > 1e-3) ? k.wl_damp_when_viol : 1.0;
+                const double wscale =
+                    k.wl_weight * damp * den_rms / (wl_rms + 1e-12);
+                double mean_act = 0;
+                for (double a : actmax) {
+                    mean_act += a;
+                }
+                if (!actmax.empty()) {
+                    mean_act /= static_cast<double>(actmax.size());
+                }
+                int mov_i = 0;
+                for (int t = 0; t < L->n_node; ++t) {
+                    if (L->is_fixed[static_cast<size_t>(t)]) {
+                        continue;
+                    }
+                    if (t == id) {
+                        break;
+                    }
+                    ++mov_i;
+                }
+                const double act = (mov_i < static_cast<int>(actmax.size()))
+                                       ? std::max(actmax[static_cast<size_t>(mov_i)], 0.0)
+                                       : 0.0;
+                const double P = (1.0 + act) / (1.0 + mean_act);
+                double dx = (wscale * gwl_x[static_cast<size_t>(id)] +
+                             gden_x[static_cast<size_t>(id)]) /
+                            P;
+                double dy = (wscale * gwl_y[static_cast<size_t>(id)] +
+                             gden_y[static_cast<size_t>(id)]) /
+                            P;
+                const double nrm = std::hypot(dx, dy);
+                if (nrm < 1e-16) {
                     continue;
                 }
-                const double act = std::max(actmax[static_cast<size_t>(mi)], 0.0);
-                const double P = 1.0 + 0.02 * std::min(act, 50.0);
-                L->x[static_cast<size_t>(i)] -=
-                    step0 *
-                    (wl_weight * gx[static_cast<size_t>(i)] + gp.gx[static_cast<size_t>(mi)]) / P;
-                L->y[static_cast<size_t>(i)] -=
-                    step0 *
-                    (wl_weight * gy[static_cast<size_t>(i)] + gp.gy[static_cast<size_t>(mi)]) / P;
-                ++mi;
+                const double x0 = L->x[static_cast<size_t>(id)];
+                const double y0 = L->y[static_cast<size_t>(id)];
+                double alpha = k.step_frac * s_min / nrm;
+                bool took = false;
+                const double R0 = layout_metrics(p, L).R_prim;
+                for (int ls = 0; ls < 8; ++ls) {
+                    L->x[static_cast<size_t>(id)] = x0 - alpha * dx;
+                    L->y[static_cast<size_t>(id)] = y0 - alpha * dy;
+                    project_layout_box(L);
+                    const double R1 = layout_metrics(p, L).R_prim;
+                    if (R1 <= R0 * (1.0 + 1e-8)) {
+                        took = true;
+                        break;
+                    }
+                    alpha *= 0.5;
+                }
+                if (!took) {
+                    L->x[static_cast<size_t>(id)] = x0;
+                    L->y[static_cast<size_t>(id)] = y0;
+                }
             }
-            project_layout_box(L);
         }
+
         SplitViews v2;
         split_movable_fixed(*L, &v2);
         ResidualPack pack2;
@@ -743,13 +849,10 @@ AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, double sigma0,
             }
         }
     }
-    SplitViews vlast;
-    split_movable_fixed(*L, &vlast);
-    ResidualPack last;
-    evaluate_hierarchy(p, vlast.cells, vlast.fix, &last);
-    r.R_prim = compute_metrics(p, vlast.cells, vlast.fix, last).R_prim;
-    r.iters = max_outer;
-    r.wl = hpwl_of(*L, ignore_net_degree);
+    Metrics last = layout_metrics(p, L);
+    r.R_prim = last.R_prim;
+    r.iters = k.max_outer;
+    r.wl = hpwl_of(*L, k.ignore_net_degree);
     return r;
 }
 

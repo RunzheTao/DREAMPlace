@@ -80,10 +80,21 @@ EvalReport evaluate_layout(const Layout& L, int num_bins, double rho_t,
 void spread_init(Layout* L);
 void pile_init(Layout* L);
 
-AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, double sigma0,
-                       int multi_scale, int max_outer, int inner_steps,
-                       double step0, int ignore_net_degree, double wl_weight,
-                       int pile);
+struct AlmKnobs {
+    double sigma0 = 4.0;
+    int multi_scale = 1;
+    int max_outer = 400;
+    int inner_steps = 4;
+    double step_frac = 0.35;   // move this fraction of s_min along the unit step
+    double wl_weight = 0.25;   // relative HPWL vs density after RMS match
+    double wl_damp_when_viol = 0.02;
+    double stop = 1e-6;
+    int ignore_net_degree = 100;
+    int pile = 1;
+    int verbose = 1;
+};
+
+AlmResult run_alm_hpwl(Layout* L, int num_bins, double rho_t, const AlmKnobs& k);
 
 }  // namespace density_window
 }  // namespace dreamplace
