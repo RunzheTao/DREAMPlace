@@ -1,0 +1,38 @@
+solve n_movable=210904 bins=512 keep_init=1 multi=0 max_outer=20 time_limit=1200
+label=a1-m3/before
+n_movable=210904 n_fixed=543 n_net=221142 num_bins=512 s_min=20.8828 rho_t=1
+R_prim=7.881247e+03 R_prim_fine=7.881247e+03 S_bin=9.687448e-01 S_hard=9.690801e-01 S_max=7.881247e+03
+HPWL=4.147078e+07 HPWL_all=4.151017e+07 ignore_degree=100 A_mov=3.728629e+07 n_finest=4175890
+eval_seconds=0.202
+  fast Jacobi n_movable=210904 n_finest=4175890 single-scale keep_init=1
+  alm-fast outer=0 R_prim=7.8812e+03 S_hard=9.6908e-01 HPWL=4.147e+07 sigma0=4 step=0.35 t=0.2s
+  alm-fast outer=1 R_prim=2.0078e+03 S_hard=9.6907e-01 HPWL=4.205e+07 sigma0=4 step=0.35 t=2.6s
+  alm-fast outer=2 R_prim=1.1888e+03 S_hard=9.6896e-01 HPWL=4.331e+07 sigma0=4 step=0.35 t=5.0s
+  alm-fast outer=3 R_prim=9.2986e+02 S_hard=9.6873e-01 HPWL=4.454e+07 sigma0=4 step=0.35 t=7.4s
+  alm-fast outer=4 R_prim=7.6667e+02 S_hard=9.6833e-01 HPWL=4.58e+07 sigma0=4 step=0.35 t=9.8s
+  alm-fast outer=5 R_prim=6.5553e+02 S_hard=9.6785e-01 HPWL=4.703e+07 sigma0=4 step=0.35 t=12.3s
+  alm-fast outer=6 R_prim=5.7228e+02 S_hard=9.6718e-01 HPWL=4.829e+07 sigma0=4 step=0.35 t=14.7s
+  alm-fast outer=7 R_prim=5.0735e+02 S_hard=9.6640e-01 HPWL=4.957e+07 sigma0=4 step=0.35 t=17.1s
+  alm-fast outer=8 R_prim=4.4960e+02 S_hard=9.6543e-01 HPWL=5.105e+07 sigma0=4 step=0.35 t=19.5s
+  alm-fast outer=9 R_prim=4.0164e+02 S_hard=9.6432e-01 HPWL=5.26e+07 sigma0=4 step=0.35 t=21.9s
+  alm-fast outer=10 R_prim=3.6360e+02 S_hard=9.6309e-01 HPWL=5.413e+07 sigma0=4 step=0.35 t=24.3s
+  alm-fast outer=11 R_prim=3.3188e+02 S_hard=9.6183e-01 HPWL=5.566e+07 sigma0=4 step=0.35 t=26.7s
+  alm-fast outer=12 R_prim=3.0571e+02 S_hard=9.6065e-01 HPWL=5.712e+07 sigma0=4 step=0.35 t=29.1s
+  alm-fast outer=13 R_prim=2.8400e+02 S_hard=9.5946e-01 HPWL=5.854e+07 sigma0=4 step=0.35 t=31.5s
+  alm-fast outer=14 R_prim=2.6536e+02 S_hard=9.5833e-01 HPWL=5.995e+07 sigma0=4 step=0.35 t=34.0s
+  alm-fast outer=15 R_prim=2.5029e+02 S_hard=9.5721e-01 HPWL=6.131e+07 sigma0=4 step=0.35 t=36.4s
+  alm-fast outer=16 R_prim=2.3713e+02 S_hard=9.5610e-01 HPWL=6.263e+07 sigma0=4 step=0.35 t=38.8s
+  alm-fast outer=17 R_prim=2.2432e+02 S_hard=9.5492e-01 HPWL=6.405e+07 sigma0=4 step=0.35 t=41.2s
+  alm-fast outer=18 R_prim=2.1365e+02 S_hard=9.5381e-01 HPWL=6.535e+07 sigma0=4 step=0.35 t=43.6s
+  alm-fast outer=19 R_prim=2.0407e+02 S_hard=9.5269e-01 HPWL=6.664e+07 sigma0=4 step=0.35 t=46.0s
+solve mode=single-hpwl-fast iters=20 stopped=0 aborted=0 note=max_outer R_prim=1.955025e+02 S_hard=9.515003e-01 HPWL=6.789456e+07 seconds=48.430
+knobs sigma0=4 step_frac=0.35 wl_weight=0.25 wl_damp=0.02 stop=1.0e-06 max_outer=20 inner=4 keep_init=1 force_fast=-1
+label=a1-m3/after
+n_movable=210904 n_fixed=543 n_net=221142 num_bins=512 s_min=20.8828 rho_t=1
+R_prim=1.955025e+02 R_prim_fine=1.955025e+02 S_bin=9.511820e-01 S_hard=9.515003e-01 S_max=1.955025e+02
+HPWL=6.789456e+07 HPWL_all=6.793395e+07 ignore_degree=100 A_mov=3.728629e+07 n_finest=4175890
+eval_seconds=0.197
+real 50.00
+user 49.14
+sys 0.85
+EXIT:0
